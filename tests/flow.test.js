@@ -307,3 +307,10 @@ test('V16.16 engine uses stall-safe Dolby preflight progress and reconcileDolbyL
  assert.ok(engine.includes('doviProgress.run('),'Dolby preflight extractions must run inside doviProgress.run');
  assert.ok(engine.includes('reconcileDolbyLevel6FrameCount('),'engine must reconcile Dolby Level 6 frame counts via reconcileDolbyLevel6FrameCount');
 });
+
+test('V16.18 engine allows timestamp-isolated decode recovery when candidate preserves source missing-DTS count',()=>{
+ assert.ok(engine.includes('b.missingDtsCount<=a.missingDtsCount'),'candidatePacketTimestampsVerified must allow preserved source missing-DTS packets');
+ assert.equal(engine.includes('b.missingDtsCount===0'),false,'strict b.missingDtsCount===0 must not block timestamp-isolated recovery');
+ const decodeSections=Array.from(engine.matchAll(/\/\/ \[STAGE:decode:start\]([\s\S]*?)\/\/ \[STAGE:decode:end\]/g),m=>m[1]);
+ assert.ok(decodeSections.some(section=>section.includes('b.missingDtsCount<=a.missingDtsCount')),'decode stage signature must cover b.missingDtsCount<=a.missingDtsCount');
+});

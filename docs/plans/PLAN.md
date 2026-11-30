@@ -1050,3 +1050,27 @@ Replace the single monolithic engine hash (`__PRECHECK_ENGINE_HASH__`) and candi
     - `${{ env.IMAGE }}:latest`
   - Update `Report candidate reference` step summary on `push` to list all three published tags.
   - Validate YAML syntax and `make check`.
+
+
+---
+
+# V16.18 Execution Plan — Allow Timestamp-Isolated Decode Recovery When Candidate Preserves Source Missing-DTS Packets
+
+## Change Categorization
+- **In-Place Bug Fix (`scripts/build.py` `STAGE:decode`):**
+  - Fixes a validation regression affecting dozens of `Monster` episodes and 4 `Log Horizon` episodes after `[Size guard] Seek-healing remux`:
+    - Those sources already contain `2` video packets with `N/A` DTS (`Non-increasing DTS transitions: source 0, candidate 0; missing DTS: source 2, candidate 2`).
+    - Candidate `frames` validation (`strictCandidateFrames === true`) passed all frame-count and PTS checks (`34,019` / `35,293` frames), but `ffmpeg -f null -` in `video_decode` emitted `[null @ ...] Application provided invalid, non monotonically increasing dts to muxer in stream 0`.
+    - Because `scripts/build.py` checked `b.missingDtsCount === 0` instead of `b.missingDtsCount <= a.missingDtsCount`, `candidatePacketTimestampsVerified` evaluated to `false`, blocking `verifyTimestampIsolatedVideo` fallback and failing the job as `[Validation inconclusive]`.
+  - **Preserved Strictness:** Candidates that introduce **new** missing-DTS packets (`b.missingDtsCount > a.missingDtsCount`) or new non-increasing DTS transitions (`b.outputDtsNonIncreasingCount > a.outputDtsNonIncreasingCount`), or fail `strictCandidateFrames`, still set `candidatePacketTimestampsVerified = false` and fail closed.
+
+## Architectural Review
+- **1. `scripts/build.py` (inside `STAGE:decode`):**
+  - Update line `230`:
+    - From: `b.missingDtsCount===0`
+    - To: `b.missingDtsCount<=a.missingDtsCount`
+  - Rebuild `flow.json` (updates `STAGE_CODE_HASHES.decode` so stale `decode` cache is invalidated, while keeping `encode`, `precheck_video`, `precheck_audio`, and `candidate_frames` hashes untouched).
+- **2. Tests & Docs:**
+  - `tests/flow.test.js`: Add TDD test verifying `engine` uses `b.missingDtsCount<=a.missingDtsCount` (and not `b.missingDtsCount===0`) in `STAGE:decode`.
+  - `docs/plans/IMPLEMENTATION_LOG.md`: Append V16.18 entry.
+  - Run `python3 scripts/stage_signatures.py --check-isolation && make check`.

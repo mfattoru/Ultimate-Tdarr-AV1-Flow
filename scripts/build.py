@@ -227,7 +227,7 @@ async function measureStreamTimeline(ffprobe, file, streamIndex, type, onProgres
 }''')
 one("  const decode=['-v','error','-xerror','-i',output,'-map',`0:${outputIndex}`];", "  const arcDevice=process.env.TDARR_ARC_DEVICE || '/dev/dri/renderD129';\n  const decode=['-v','error','-xerror','-progress','pipe:1','-nostats','-init_hw_device',`vaapi=va:${arcDevice}`,'-init_hw_device','qsv=hw@va','-hwaccel','qsv','-hwaccel_device','hw','-hwaccel_output_format','qsv','-i',output,'-map',`0:${outputIndex}`];")
 one("  for (const [,dstIndex] of tracks.audio) decode.push('-map',`0:${dstIndex}`);", '')
-one('  await runTimelineProcess(ffmpeg,decode);', '''  const candidatePacketTimestampsVerified=durationHints?.strictCandidateFrames===true && a.totalPackets>0 && b.totalPackets>0 && b.missingDtsCount===0 && b.outputDtsNonIncreasingCount<=a.outputDtsNonIncreasingCount;
+one('  await runTimelineProcess(ffmpeg,decode);', '''  const candidatePacketTimestampsVerified=durationHints?.strictCandidateFrames===true && a.totalPackets>0 && b.totalPackets>0 && b.missingDtsCount<=a.missingDtsCount && b.outputDtsNonIncreasingCount<=a.outputDtsNonIncreasingCount;
   const proactiveTimestampIsolated=candidatePacketTimestampsVerified && b.outputDtsNonIncreasingCount>0;
   let videoAttemptCount=0,audioAttemptCount=0;
   if(proactiveTimestampIsolated && typeof durationHints?.log==='function'){

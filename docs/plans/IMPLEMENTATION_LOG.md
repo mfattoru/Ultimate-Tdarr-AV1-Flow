@@ -270,3 +270,13 @@
   - Added TDD tests in [`tests/policy.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/policy.test.js), [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js), [`tests/progress.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/progress.test.js), and [`tests/flow_test_runtime.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow_test_runtime.js).
 - **Verification:**
   - `python3 scripts/stage_signatures.py --check-isolation && make check`: verified all 4 isolation invariants `true`, full test suite passing, and `git diff --check` clean.
+
+
+## 2026-11-30 — Timestamp-Isolated Decode Recovery for Preserved Missing-DTS Packets (V16.18)
+
+- **Scope:** In-place bug fix in [`scripts/build.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build.py#L230) (`STAGE:decode`), [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json), and [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js) (plan in [`docs/plans/PLAN.md`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/docs/plans/PLAN.md)), triggered by production `Monster` and `Log Horizon` `[Size guard] Seek-healing remux` failures.
+- **Changes implemented:**
+  - Changed `candidatePacketTimestampsVerified` in [`scripts/build.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build.py#L230) from `b.missingDtsCount===0` to `b.missingDtsCount<=a.missingDtsCount` so candidates that merely preserve source missing-DTS packets (`missing DTS: source 2, candidate 2`) while passing `strictCandidateFrames` (`frames: passed`) can fall back to `verifyTimestampIsolatedVideo` instead of failing on FFmpeg's `null` muxer DTS check.
+  - Rebuilt [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json) and added TDD coverage in [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js).
+- **Verification:**
+  - `python3 scripts/stage_signatures.py --check-isolation && make check`: verified all 4 isolation invariants `true`, `429/429` tests passing, and `git diff --check` clean.
