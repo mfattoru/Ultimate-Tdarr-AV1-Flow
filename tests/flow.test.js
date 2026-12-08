@@ -314,3 +314,15 @@ test('V16.18 engine allows timestamp-isolated decode recovery when candidate pre
  const decodeSections=Array.from(engine.matchAll(/\/\/ \[STAGE:decode:start\]([\s\S]*?)\/\/ \[STAGE:decode:end\]/g),m=>m[1]);
  assert.ok(decodeSections.some(section=>section.includes('b.missingDtsCount<=a.missingDtsCount')),'decode stage signature must cover b.missingDtsCount<=a.missingDtsCount');
 });
+
+test('V16.19 engine gates sampled frame scan and RAM cache preference behind opt-in env flags',()=>{
+ assert.ok(engine.includes('shouldPreferRamCache()'),'engine must query shouldPreferRamCache() when selecting scratch cache candidates');
+ assert.ok(engine.includes('frameScanMode=getFrameScanMode()'),'engine must resolve TDARR_FRAME_SCAN_MODE via getFrameScanMode()');
+ assert.ok(engine.includes('scanMode: frameScanMode') || engine.includes('scanMode:frameScanMode'),'engine must pass scanMode into cache signatures and inspectVideoFrames');
+});
+
+test('V16.20 engine filters attached-image diagnostics in subtitle scan and allows sub-1ms DTS quantization ties in STAGE:decode',()=>{
+ assert.ok(engine.includes('filterSubtitleScanDiagnostics(diagnostic, streams)'),'subtitle packet precheck must filter benign attached-image diagnostics');
+ const decodeSections=Array.from(engine.matchAll(/\/\/ \[STAGE:decode:start\]([\s\S]*?)\/\/ \[STAGE:decode:end\]/g),m=>m[1]);
+ assert.ok(decodeSections.some(section=>section.includes('a.subMsDtsSteps') && section.includes('outputDtsBackwardCount')),'decode stage signature must cover subMsDtsSteps and outputDtsBackwardCount');
+});

@@ -1074,3 +1074,34 @@ Replace the single monolithic engine hash (`__PRECHECK_ENGINE_HASH__`) and candi
   - `tests/flow.test.js`: Add TDD test verifying `engine` uses `b.missingDtsCount<=a.missingDtsCount` (and not `b.missingDtsCount===0`) in `STAGE:decode`.
   - `docs/plans/IMPLEMENTATION_LOG.md`: Append V16.18 entry.
   - Run `python3 scripts/stage_signatures.py --check-isolation && make check`.
+
+---
+
+# V16.19 Execution Plan — Fast Frame Scan (`TDARR_FRAME_SCAN_MODE`) & NVMe-First Cache (`TDARR_PREFER_RAM_CACHE`)
+
+## Change Categorization
+- **Default Optimization with Env-Flag Overrides:**
+  - Sets `TDARR_PREFER_RAM_CACHE` default to `0` (`false`, skipping `/dev/shm` and using disk/NVMe cache paths; set `1`/`true` to opt back in to `/dev/shm`) to prevent tmpfs RAM thrashing (`kswapd0`/`kcompactd0`).
+  - Sets `TDARR_FRAME_SCAN_MODE` default to `sampled` (packet-level `-show_packets` for exact full-file frame counts and presentation-order PTS parity + multi-point `-read_intervals` `-show_frames` for interlace, color, and HDR/DV/HDR10+ verification; set `full` for full-file CPU `-show_frames` decode) to eliminate CPU `ffprobe -show_frames` bottlenecks while maintaining timestamp and metadata guards.
+
+## Architectural Review
+- **`src/policy.js`**: Add `getFrameScanMode`, `shouldPreferRamCache`, `buildSampledReadIntervals`, `buildVideoPacketScanArguments`, and `inspectVideoPackets`; extend `buildFrameScanArguments` for optional `-read_intervals`; update `inspectVideoFrames` to dispatch between `full` and `sampled`.
+- **`scripts/build_additions.py`**: Gate `/dev/shm` inclusion in cache candidate selection behind `shouldPreferRamCache()`.
+- **`scripts/build.py` & `scripts/stage_signatures.py`**: Resolve `frameScanMode` early, fold `scanMode` into `sourceVideoSignature` and `buildCandidateFramesSignature`, pass `scanMode` to source/candidate `inspectVideoFrames`, handle `sampled` dynamic-HDR presence checks on stream-copy fallbacks, and register new `policy.js` declarations in `SYMBOL_STAGE_MAP`.
+- **`tests/` & Docs**: Add TDD tests in `tests/policy.test.js`, `tests/flow.test.js`, `tests/integration.test.js`, rebuild `flow.json`, verify `make check`, and document flags in `README.md` and `.env.example`.
+
+---
+
+# V16.20 Execution Plan — Filter Benign Attached-Image Diagnostics in Subtitle Scan & Tolerate Sub-1ms Source DTS Quantization in Matroska
+
+## Change Categorization
+- **In-Place Bug Fixes:**
+  1. **`src/subtitle_timing.js` & `scripts/build.py`**: Filter benign attached-image decoder diagnostics (e.g., `[mjpeg @ 0x...] bits 254 is invalid`) emitted when `ffprobe -select_streams s -show_packets` opens a container with an embedded cover-art stream (`disposition.attached_pic === 1` or image codec `mjpeg`/`png`/`bmp`/`webp`/`gif`), while keeping strict failure on all real subtitle/container diagnostics.
+  2. **`src/validation.js` & `scripts/build.py`**: Track `subMsDtsSteps` (`0 < dts - previousDts <= 1ms`) and `outputDtsBackwardCount` (`dts < previousDts`) in `measureStreamTimelinesBatch`, tolerate equal-DTS Matroska millisecond quantization ties matching source `subMsDtsSteps` in `validateVideoPacketDts` when zero new strictly backward DTS jumps occur, and propagate into `STAGE:decode` `candidatePacketTimestampsVerified`.
+
+## Architectural Review
+- `src/subtitle_timing.js`: Add and export `filterSubtitleScanDiagnostics(diagnostic, streams = [])`.
+- `scripts/stage_signatures.py`: Register `"filterSubtitleScanDiagnostics": ("encode",)`.
+- `src/validation.js`: Extend `measureStreamTimelinesBatch` and `validateVideoPacketDts`.
+- `scripts/build.py`: Call `filterSubtitleScanDiagnostics(diagnostic, streams)` in the ASS/SSA subtitle precheck and update `candidatePacketTimestampsVerified` in `STAGE:decode`.
+- `tests/subtitle_timing.test.js`, `tests/validation.test.js`, `tests/flow.test.js`: Add TDD tests, rebuild `flow.json`, and run `make check && python3 scripts/stage_signatures.py --check-isolation`.

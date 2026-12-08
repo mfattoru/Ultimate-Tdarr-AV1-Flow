@@ -395,3 +395,52 @@ test('proactive timestamp-isolated decode still rejects corrupt candidates',asyn
   const o=options({candidatePacketTimestampsVerified:true,proactiveTimestampIsolated:true,runVideo:async()=>{throw Error('Invalid data found');}});
   await assert.rejects(verifyCandidateDecodes(o),e=>e.validation?.outcome==='rejected');
 });
+
+test('V16.20 measureStreamTimelinesBatch and validateVideoPacketDts tolerate Matroska sub-1ms source DTS quantization without allowing backward jumps',async()=>{
+  const {measureStreamTimelinesBatch,validateVideoPacketDts}=require('../src/validation');
+  const srcMap=await measureStreamTimelinesBatch(
+    'ffprobe',
+    'src.mp4',
+    [{index:0,type:'video'}],
+    async(_bin,_argv,onLine)=>{
+      onLine('pts_time=4.938267|dts_time=4.904900|duration_time=0.033367|pos=100');
+      onLine('pts_time=5.105100|dts_time=4.904908|duration_time=0.033367|pos=200');
+      onLine('pts_time=5.004967|dts_time=4.904917|duration_time=0.033367|pos=300');
+    },
+    undefined,
+    5,
+    'source'
+  );
+  const srcStats=srcMap.get(0);
+  assert.equal(srcStats.outputDtsNonIncreasingCount,0);
+  assert.equal(srcStats.outputDtsBackwardCount,0);
+  assert.equal(srcStats.subMsDtsSteps,2);
+
+  const dstMap=await measureStreamTimelinesBatch(
+    'ffprobe',
+    'dst.mkv',
+    [{index:0,type:'video'}],
+    async(_bin,_argv,onLine)=>{
+      onLine('pts_time=4.938000|dts_time=4.905000|duration_time=0.033000|pos=100');
+      onLine('pts_time=5.105000|dts_time=4.905000|duration_time=0.033000|pos=200');
+      onLine('pts_time=5.005000|dts_time=4.905000|duration_time=0.033000|pos=300');
+    },
+    undefined,
+    5,
+    'candidate'
+  );
+  const dstStats=dstMap.get(0);
+  assert.equal(dstStats.outputDtsNonIncreasingCount,2);
+  assert.equal(dstStats.outputDtsBackwardCount,0);
+  assert.equal(dstStats.subMsDtsSteps,0);
+
+  assert.doesNotThrow(()=>validateVideoPacketDts(srcStats,dstStats));
+  assert.throws(
+    ()=>validateVideoPacketDts(srcStats,{...dstStats,outputDtsNonIncreasingCount:3}),
+    e=>e.validation?.outcome==='inconclusive'&&e.validation.code==='video_packet_dts_unverified'
+  );
+  assert.throws(
+    ()=>validateVideoPacketDts(srcStats,{...dstStats,outputDtsNonIncreasingCount:1,outputDtsBackwardCount:1}),
+    e=>e.validation?.outcome==='inconclusive'&&e.validation.code==='video_packet_dts_unverified'
+  );
+});

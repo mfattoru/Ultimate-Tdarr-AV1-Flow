@@ -227,7 +227,7 @@ async function measureStreamTimeline(ffprobe, file, streamIndex, type, onProgres
 }''')
 one("  const decode=['-v','error','-xerror','-i',output,'-map',`0:${outputIndex}`];", "  const arcDevice=process.env.TDARR_ARC_DEVICE || '/dev/dri/renderD129';\n  const decode=['-v','error','-xerror','-progress','pipe:1','-nostats','-init_hw_device',`vaapi=va:${arcDevice}`,'-init_hw_device','qsv=hw@va','-hwaccel','qsv','-hwaccel_device','hw','-hwaccel_output_format','qsv','-i',output,'-map',`0:${outputIndex}`];")
 one("  for (const [,dstIndex] of tracks.audio) decode.push('-map',`0:${dstIndex}`);", '')
-one('  await runTimelineProcess(ffmpeg,decode);', '''  const candidatePacketTimestampsVerified=durationHints?.strictCandidateFrames===true && a.totalPackets>0 && b.totalPackets>0 && b.missingDtsCount<=a.missingDtsCount && b.outputDtsNonIncreasingCount<=a.outputDtsNonIncreasingCount;
+one('  await runTimelineProcess(ffmpeg,decode);', '''  const candidatePacketTimestampsVerified=durationHints?.strictCandidateFrames===true && a.totalPackets>0 && b.totalPackets>0 && b.missingDtsCount<=a.missingDtsCount && (b.outputDtsBackwardCount||0)<=(a.outputDtsBackwardCount||0) && b.outputDtsNonIncreasingCount<=a.outputDtsNonIncreasingCount+(a.subMsDtsSteps||0);
   const proactiveTimestampIsolated=candidatePacketTimestampsVerified && b.outputDtsNonIncreasingCount>0;
   let videoAttemptCount=0,audioAttemptCount=0;
   if(proactiveTimestampIsolated && typeof durationHints?.log==='function'){
@@ -606,9 +606,11 @@ one('  const vCodec = (mainVideo.codec_name || "").toLowerCase();', '''  const m
     log(args.variables.user.failure_reason);
     return {outputFileObj:args.inputFileObj,outputNumber:2,variables:args.variables};
   }
-  let selectedQuality, missingSourceSar=false, infoSquarePixels=false;
+  let selectedQuality, missingSourceSar=false, infoSquarePixels=false, frameScanMode='full';
   try {
     selectedQuality=selectQualityValue();
+    frameScanMode=getFrameScanMode();
+    shouldPreferRamCache();
     // These checks depend only on the probed stream header. Ignore field_order
     // here because the full decoded-frame scan remains authoritative for it.
     guardSourceVideo({...mainVideo,field_order:"progressive"});
@@ -668,7 +670,7 @@ one('  const vCodec = (mainVideo.codec_name || "").toLowerCase();', '''  const m
       } catch(_) { return ''; }
     };
     toolVersions={node:process.version,ffprobe:versionOf(ffprobeBin),ffmpeg:versionOf(ffmpegBin),doviTool:optionalVersionOf('dovi_tool')};
-    sourceVideoSignature=hashJson({codeHash:STAGE_CODE_HASHES.precheck_video,node:toolVersions.node,ffprobe:toolVersions.ffprobe,video:mainVideo,mediaInfo:preflightInfoVideo});
+    sourceVideoSignature=hashJson({codeHash:STAGE_CODE_HASHES.precheck_video,node:toolVersions.node,ffprobe:toolVersions.ffprobe,scanMode:frameScanMode,video:mainVideo,mediaInfo:preflightInfoVideo});
     sourceAudioSignature=hashJson({codeHash:STAGE_CODE_HASHES.precheck_audio,node:toolVersions.node,ffprobe:toolVersions.ffprobe,ffmpeg:toolVersions.ffmpeg,audioStreams:(streams || []).filter(s=>s.codec_type==='audio').map(s=>({index:s.index,codec:s.codec_name,timeBase:s.time_base,channels:s.channels,tags:s.tags,disposition:s.disposition}))});
     sourceHdrSignature=hashJson({codeHash:STAGE_CODE_HASHES.precheck_video,node:toolVersions.node,ffprobe:toolVersions.ffprobe,ffmpeg:toolVersions.ffmpeg,doviTool:toolVersions.doviTool,video:mainVideo,mediaInfo:preflightInfoVideo});
     const sourcePrecheckRef=await resolveSourcePrecheckRef();
@@ -765,12 +767,12 @@ one('  const vCodec = (mainVideo.codec_name || "").toLowerCase();', '''  const m
     log(args.variables.user.failure_reason);
     return {outputFileObj:args.inputFileObj,outputNumber:2,variables:args.variables};
   }
-  const scanOptions={staticMetadata:true,timestamps:true,failFast:true,scanRole:"source",allowIntroMasteringSplice:true,sourceBasic:preflightBasic,threads:getDecodeThreadCount(),expectedColor:mainVideo,expectedFrames:frameEstimate,expectedDuration:Number(mainVideo.duration || args.inputFileObj?.ffProbeData?.format?.duration || 0),assertUnchanged:assertOriginalUnchanged,onProgress:(frames,total,complete,fps,ratio)=>{const r=complete?1:Number.isFinite(ratio)?Math.min(0.99,Math.max(0,ratio)):total>0?Math.min(0.99,frames/total):0;reportWorkerProgress(args.updateWorker,{percentage:stageProgressValue(progressPlan.sourceScan,r),fps,status:"Precheck: full source video scan"},initialWorkerProgressDetails);}};
+  const scanOptions={scanMode:frameScanMode,staticMetadata:true,timestamps:true,failFast:true,scanRole:"source",allowIntroMasteringSplice:true,sourceBasic:preflightBasic,threads:getDecodeThreadCount(),expectedColor:mainVideo,expectedFrames:frameEstimate,expectedDuration:Number(mainVideo.duration || args.inputFileObj?.ffProbeData?.format?.duration || 0),assertUnchanged:assertOriginalUnchanged,onProgress:(frames,total,complete,fps,ratio)=>{const r=complete?1:Number.isFinite(ratio)?Math.min(0.99,Math.max(0,ratio)):total>0?Math.min(0.99,frames/total):0;reportWorkerProgress(args.updateWorker,{percentage:stageProgressValue(progressPlan.sourceScan,r),fps,status:frameScanMode==="sampled"?"Precheck: packet + sampled source scan":"Precheck: full source video scan"},initialWorkerProgressDetails);}};
   let frameScan;
   const sourceScanStartedAt=Date.now();
   try {
-    initialWorkerProgressDetails.status="Precheck: full source video scan";
-    initialWorkerProgressDetails.workerLog="Full CPU source frame, color, HDR, and timestamp scan.";
+    initialWorkerProgressDetails.status=frameScanMode==="sampled"?"Precheck: packet + sampled source scan":"Precheck: full source video scan";
+    initialWorkerProgressDetails.workerLog=frameScanMode==="sampled"?"Full packet timeline plus sampled CPU source frame, color, and HDR scan.":"Full CPU source frame, color, HDR, and timestamp scan.";
     reportWorkerProgress(args.updateWorker,{percentage:progressPlan.sourceScan.start,fps:0,status:initialWorkerProgressDetails.status},initialWorkerProgressDetails);
     log("[Source precheck] Running the full CPU source frame, color, HDR, and timestamp scan before encoding.");
     frameScan=await inspectVideoFrames(ffprobeBin,inputPath,mainVideo.index,scanOptions);
@@ -782,7 +784,7 @@ one('  const vCodec = (mainVideo.codec_name || "").toLowerCase();', '''  const m
     if (frameScan.interlaced) throw Error("Interlaced video frames are unsupported");
     if (frameScan.colorInfo.conflict) throw Error("Source frame color signaling conflicts with the stream");
     validateSdrFrameSignaling(preflightBasic,frameScan,mainVideo);
-    log(`[Source precheck] Scanned ${frameScan.frames} frames in ${((Date.now()-sourceScanStartedAt)/1000).toFixed(2)}s.`);
+    log(`[Source precheck] Scanned ${frameScan.frames} frames${frameScan.scanMode==="sampled"?` (sampled ${frameScan.sampledFrames} decoded frames)`:""} in ${((Date.now()-sourceScanStartedAt)/1000).toFixed(2)}s.`);
   } catch (err) {
     const detail=String(err?.message || err);
     const sourceCorruption=isKnownVideoCorruptionDiagnostic(detail) || detail.toLowerCase().includes('[source media corruption]');
@@ -818,8 +820,8 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
       outputFrameScan = cachedCandidateFrames.frameScan;
       if (typeof expected.log === 'function') expected.log(`[Validation frames] Reused ${outputFrameScan.frames} verified candidate frames.`);
     } else {
-      outputFrameScan = await inspectVideoFrames(ffprobeBin,outputPath,video[0].index,{staticMetadata:!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanStaticHdr,timestamps:!!expected.sourceFrameScan,failFast:true,scanRole:"candidate",rejectDolbyVision:(!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanDovi) && !allowSourceDovi,rejectHdr10Plus:(!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanDovi || !!expected.stripOrphanStaticHdr) && !allowSourceHdr10Plus,threads:getDecodeThreadCount(),expectedColor:video[0],expectedFrames,assertUnchanged:expected.assertOriginalUnchanged,onProgress:(frames,total,complete,fps)=>{const r=complete?1:total>0?Math.min(0.99,frames/total):0;reportWorkerProgress(expected.updateWorker,{percentage:stageProgressValue(candidateFrameRange,r),fps,status:"Validation: output frame, color, and HDR scan"});}});
-      if (typeof expected.log === 'function') expected.log(`[Validation frames] Scanned ${outputFrameScan.frames} candidate frames.`);
+      outputFrameScan = await inspectVideoFrames(ffprobeBin,outputPath,video[0].index,{scanMode:expected.scanMode ?? getFrameScanMode(),staticMetadata:!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanStaticHdr,timestamps:!!expected.sourceFrameScan,failFast:true,scanRole:"candidate",rejectDolbyVision:(!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanDovi) && !allowSourceDovi,rejectHdr10Plus:(!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanDovi || !!expected.stripOrphanStaticHdr) && !allowSourceHdr10Plus,threads:getDecodeThreadCount(),expectedColor:video[0],expectedFrames,expectedDuration:Number(dst.format?.duration || 0),assertUnchanged:expected.assertOriginalUnchanged,onProgress:(frames,total,complete,fps,ratio)=>{const r=complete?1:Number.isFinite(ratio)?Math.min(0.99,Math.max(0,ratio)):total>0?Math.min(0.99,frames/total):0;reportWorkerProgress(expected.updateWorker,{percentage:stageProgressValue(candidateFrameRange,r),fps,status:expected.scanMode==="sampled"?"Validation: packet + sampled output scan":"Validation: output frame, color, and HDR scan"});}});
+      if (typeof expected.log === 'function') expected.log(`[Validation frames] Scanned ${outputFrameScan.frames} candidate frames${outputFrameScan.scanMode==="sampled"?` (sampled ${outputFrameScan.sampledFrames} decoded frames)`:""}.`);
       if (candFramesRef && candFramesSig) {
         saveCandidateFramesCache(candFramesRef, candFramesSig, outputFrameScan);
       }
@@ -837,7 +839,9 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
     if (!expected.sourceHdr) throw new Error("HDR10 source metadata missing");
     if (isStreamCopyFallback && expected.sourceClass === "dovi5_hdr10") {
       const expectedDovi = expected.sourceFrameScan?.dovi || 0;
-      if (expectedDovi < 1 || outputFrameScan.interlaced || outputFrameScan.otherDynamic || outputFrameScan.hdr10plus || outputFrameScan.dovi !== expectedDovi) {
+      const isSampledDynamic = outputFrameScan.scanMode === "sampled" || expected.sourceFrameScan?.scanMode === "sampled";
+      const doviMismatch = isSampledDynamic ? outputFrameScan.dovi < 1 : outputFrameScan.dovi !== expectedDovi;
+      if (expectedDovi < 1 || outputFrameScan.interlaced || outputFrameScan.otherDynamic || outputFrameScan.hdr10plus || doviMismatch) {
         throw new Error("Stream-copied HDR output changed dynamic metadata or interlacing");
       }
       const sourceVideoStream = (src.streams || []).find(s => s.codec_type === "video") || {};
@@ -859,7 +863,10 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
       validateHdr10(sourceHdrCopy, outputHdrCopy, {allowDynamicHdr: true});
       const expectedDovi = expected.sourceFrameScan?.dovi || 0;
       const expectedHdr10Plus = expected.sourceFrameScan?.hdr10plus || 0;
-      if (outputFrameScan.interlaced || outputFrameScan.otherDynamic || outputFrameScan.dovi !== expectedDovi || outputFrameScan.hdr10plus !== expectedHdr10Plus) {
+      const isSampledDynamic = outputFrameScan.scanMode === "sampled" || expected.sourceFrameScan?.scanMode === "sampled";
+      const doviMismatch = isSampledDynamic ? ((outputFrameScan.dovi > 0) !== (expectedDovi > 0)) : (outputFrameScan.dovi !== expectedDovi);
+      const hdr10PlusMismatch = isSampledDynamic ? ((outputFrameScan.hdr10plus > 0) !== (expectedHdr10Plus > 0)) : (outputFrameScan.hdr10plus !== expectedHdr10Plus);
+      if (outputFrameScan.interlaced || outputFrameScan.otherDynamic || doviMismatch || hdr10PlusMismatch) {
         throw new Error("Stream-copied HDR output changed dynamic metadata or interlacing");
       }
       const copyHdrRequirements = hdrFrameMetadataRequirements(sourceHdrCopy, expected.optionalHdrStatic);
@@ -1159,7 +1166,7 @@ one('    // Stamp flow signature on all encoded and bloat-fallback files to prev
 one('encoded_by=ArcAV1_QSV','encoded_by=ArcAV1_QSV_V15')
 one('cmdArgs.push("-metadata:g", "encoded_by=ArcAV1_QSV_V15");', 'cmdArgs.push("-metadata:g", forceStreamCopy ? "encoded_by=ArcAV1_SeekHeal_V15" : useSoftwareFallback ? "encoded_by=ArcAV1_SVTAV1_HDRFallback_V15" : "encoded_by=ArcAV1_QSV_V15");')
 one('      codec: expectedVideoCodec,\n', '      codec: expectedVideoCodec,\n      requireMarker: true,\n      hdr10: hdrClass === "hdr10" || hdrClass === "dovi81_hdr10" || hdrClass === "dovi7_hdr10" || hdrClass === "hdr10plus_hdr10" || hdrClass === "dovi81_hdr10plus_hdr10" || hdrClass === "dovi7_hdr10plus_hdr10" || hdrClass === "dovi5_hdr10",\n      optionalHdrStatic: hdrClass === "hdr10",\n      hlg: hdrClass === "hlg",\n      untagged: hdrClass === "untagged",\n      stripOrphanDovi,\n      stripOrphanStaticHdr,\n      sourceClass: hdrClass,\n      sourceHdr: hdrSource,\n      sdrSource,\n      sourceFrameScan: frameScan,\n      outputMarker: isBloat ? \"ArcAV1_SeekHeal_V15\" : softwareHdrFallback ? \"ArcAV1_SVTAV1_HDRFallback_V15\" : \"ArcAV1_QSV_V15\",\n')
-one('      sourceFrameScan: frameScan,\n', '      sourceFrameScan: frameScan,\n      sourceSquarePixels: infoSquarePixels,\n      updateWorker: args.updateWorker,\n      log,\n      assertOriginalUnchanged: assertOriginalUnchanged,\n      audioTimestampRepairIndices: Array.from(audioTimestampRepairs.keys()),\n      quarantineEntry: quarantinedCandidate,\n      candidateFramesSignature: effectiveCandidateFramesSignature,\n      progressPlan,\n')
+one('      sourceFrameScan: frameScan,\n', '      sourceFrameScan: frameScan,\n      scanMode: frameScanMode,\n      sourceSquarePixels: infoSquarePixels,\n      updateWorker: args.updateWorker,\n      log,\n      assertOriginalUnchanged: assertOriginalUnchanged,\n      audioTimestampRepairIndices: Array.from(audioTimestampRepairs.keys()),\n      quarantineEntry: quarantinedCandidate,\n      candidateFramesSignature: effectiveCandidateFramesSignature,\n      progressPlan,\n')
 one('    const valResult = await validateOutput(ffprobeBin, inputPath, outputPath, {', '''    effectiveCandidateFramesSignature = buildCandidateFramesSignature(quarantinedCandidate ? quarantinedCandidate.marker === "ArcAV1_SeekHeal_V15" : isBloat);
     currentStageSignatures = (currentEncodeSignature && effectiveCandidateFramesSignature && currentDecodeSignature)
       ? { encode: currentEncodeSignature, candidateFrames: effectiveCandidateFramesSignature, decode: currentDecodeSignature }
@@ -1252,7 +1259,8 @@ one('  const cleanBase =', '''  // Styled Matroska subtitles can depend on attac
         guard.push(packet);
       });
       assertOriginalUnchanged();
-      if(String(diagnostic || '').trim())throw Error(`Subtitle packet scan emitted diagnostics: ${String(diagnostic).trim().slice(-500)}`);
+      const filteredSubDiag=filterSubtitleScanDiagnostics(diagnostic, streams);
+      if(filteredSubDiag)throw Error(`Subtitle packet scan emitted diagnostics: ${filteredSubDiag.slice(-500)}`);
       for(const [index,guard] of guards){
         const result=guard.finish();
         if(result.missingPts)throw Error(`[Subtitle guard] ASS/SSA source stream 0:${index} has ${result.missingPts} packet(s) without a usable PTS`);
@@ -1435,7 +1443,7 @@ e=(src/'precheck_cache.js').read_text()+'\n'+e
 e='const STAGE_CODE_HASHES=__STAGE_CODE_HASHES_JSON__;\n'+e
 one('  const needsProactiveHybrid = hdrClass === "dovi5_hdr10"', '  // [STAGE:encode:start]\n  const needsProactiveHybrid = hdrClass === "dovi5_hdr10"')
 one('    pipelineMode = "Size Bloat Fallback (Original Video Stream-Copy + Seek Healed)";', '    // [STAGE:encode:end]\n    pipelineMode = "Size Bloat Fallback (Original Video Stream-Copy + Seek Healed)";')
-one('  const scanOptions={staticMetadata:true,timestamps:true,failFast:true,scanRole:"source",allowIntroMasteringSplice:true,', '''  // [STAGE:precheck_video:start]
+one('  const scanOptions={scanMode:frameScanMode,staticMetadata:true,timestamps:true,failFast:true,scanRole:"source",allowIntroMasteringSplice:true,', '''  // [STAGE:precheck_video:start]
   // Stage-scoped signatures isolate source precheck, encode, candidate frame scan, and decode checks.
   let progressPlan=createStageProgressPlan({
     route:(quarantinedCandidate?.kind==="svt_av1_encode"||preflightDoviRoute==="dovi5_hdr10")?"sw_hdr":(!useQsvDecode(mainVideo)||isInterlacedFieldOrderTag(mainVideo))?"hybrid":"qsv",
@@ -1446,7 +1454,7 @@ one('  const scanOptions={staticMetadata:true,timestamps:true,failFast:true,scan
     hasCandidateFrames:true,
     hasAudioDecode:true
   });
-  const scanOptions={staticMetadata:true,timestamps:true,failFast:true,scanRole:"source",allowIntroMasteringSplice:true,''')
+  const scanOptions={scanMode:frameScanMode,staticMetadata:true,timestamps:true,failFast:true,scanRole:"source",allowIntroMasteringSplice:true,''')
 one('    frameScan=await inspectVideoFrames(ffprobeBin,inputPath,mainVideo.index,scanOptions);', '''    if(cachedFrameScan){
       frameScan=cachedFrameScan;
       log(`[Source precheck] Reused ${frameScan.frames} verified source frames from quarantine.`);
@@ -1455,7 +1463,7 @@ one('    frameScan=await inspectVideoFrames(ffprobeBin,inputPath,mainVideo.index
       frameScan=await inspectVideoFrames(ffprobeBin,inputPath,mainVideo.index,scanOptions);
     }
     // [STAGE:precheck_video:end]''')
-one('    log("[Source precheck] Running the full CPU source frame, color, HDR, and timestamp scan before encoding.");', '    if(!cachedFrameScan)log("[Source precheck] Running the full CPU source frame, color, HDR, and timestamp scan before encoding.");')
+one('    log("[Source precheck] Running the full CPU source frame, color, HDR, and timestamp scan before encoding.");', '    if(!cachedFrameScan)log(frameScanMode==="sampled"?"[Source precheck] Running sampled frame scan + full packet timeline before encoding.":"[Source precheck] Running the full CPU source frame, color, HDR, and timestamp scan before encoding.");')
 one('  const audioTimestampRepairs = new Map();', '''  const audioTimestampRepairs = new Map();
   const currentAudioPrecheckStreams=finalAudioStreams.map(s=>({index:s.index,timeBase:String(s.time_base || '')}));
   const persistPrechecks=(entry,force=false)=>{
@@ -1503,6 +1511,7 @@ one('await precheckRetainedSourceAudio();', '''await precheckRetainedSourceAudio
   buildCandidateFramesSignature = isSeekHeal => toolVersions ? hashJson({
     codeHash: STAGE_CODE_HASHES.candidate_frames,
     ffprobe: toolVersions.ffprobe,
+    scanMode: frameScanMode,
     hdr10: hdrClass === "hdr10" || hdrClass === "dovi81_hdr10" || hdrClass === "dovi7_hdr10" || hdrClass === "hdr10plus_hdr10" || hdrClass === "dovi81_hdr10plus_hdr10" || hdrClass === "dovi7_hdr10plus_hdr10" || hdrClass === "dovi5_hdr10",
     hlg: hdrClass === "hlg",
     untagged: hdrClass === "untagged",

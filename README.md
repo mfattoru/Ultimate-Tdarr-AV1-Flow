@@ -83,6 +83,8 @@ Configure these variables in the Tdarr node/container environment:
 | `TDARR_ARC_DEVICE` | Arc render device; defaults to `/dev/dri/renderD129`. |
 | `TDARR_QSV_ICQ` | Global QSV quality value; defaults to `22`. |
 | `TDARR_DECODE_THREADS` | CPU decode threads per job; defaults to `4`, accepted range `1–16`. `TDARR_PRECHECK_THREADS` is a compatibility alias. |
+| `TDARR_FRAME_SCAN_MODE` | Frame scan mode: `sampled` (default, full-file packet `-show_packets` timeline for exact frame count/PTS parity + multi-point `-read_intervals` `-show_frames` sampling for interlace/color/HDR checks) or `full` (full-file CPU `-show_frames` decode). |
+| `TDARR_PREFER_RAM_CACHE` | Defaults to `0` (`false`): skip `/dev/shm` tmpfs and write scratch files directly to disk/NVMe cache paths (e.g., `/transcode_cache` mapped directly to `/mnt/cache/...` on Unraid to avoid `shfs` FUSE overhead). Set `1`/`true`/`yes`/`on` to prefer `/dev/shm` when host-RAM headroom allows. |
 | `TDARR_DISCORD_WEBHOOK` | Discord notification endpoint. |
 | `TDARR_ARR_RADARR_URL`, `TDARR_ARR_RADARR_API_KEY` | Radarr endpoint and key. |
 | `TDARR_ARR_SONARR_TV_URL`, `TDARR_ARR_SONARR_TV_API_KEY` | TV Sonarr endpoint and key. |
@@ -99,7 +101,7 @@ Candidate validation records its stage, outcome, and bounded diagnostics in `var
 
 Stream, frame-count, color/HDR, payload, and timing requirements retain their existing tolerances. Missing source timestamps can make comparison inconclusive; timestamps newly lost from an otherwise complete candidate are a rejection. Candidate-only failures and inconclusive checks cannot trigger an Arr corruption search. A source search after a decode rejection requires an independent strict decode failure on the corresponding source track.
 
-Jobs coordinate scratch capacity through shared reservations rather than a single-job lock. `/dev/shm` is preferred when capacity and host-RAM headroom allow it; otherwise the configured disk cache is used. Each job records its own scratch directory and reservation heartbeat.
+Jobs coordinate scratch capacity through shared reservations rather than a single-job lock. By default (`TDARR_PREFER_RAM_CACHE=0`), `/dev/shm` is skipped and scratch I/O routes directly to the configured disk cache (mount `/transcode_cache` to `/mnt/cache/...` rather than `/mnt/user/...` on Unraid to avoid `shfs` FUSE overhead). Setting `TDARR_PREFER_RAM_CACHE=1` opts back into preferring `/dev/shm` when capacity and host-RAM headroom allow it. Each job records its own scratch directory and reservation heartbeat.
 
 ## Candidate quarantine and fresh re-encoding
 

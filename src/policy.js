@@ -487,6 +487,44 @@ const getDecodeThreadCount = () => {
   if(!value||!Number.isSafeInteger(threads)||threads<1||threads>16) throw Error('TDARR_DECODE_THREADS must be an integer from 1 to 16');
   return threads;
 };
+const getFrameScanMode = () => {
+  const raw=process.env.TDARR_FRAME_SCAN_MODE;
+  if(raw===undefined)return 'sampled';
+  const mode=String(raw).trim().toLowerCase();
+  if(mode!=='full'&&mode!=='sampled') throw Error('TDARR_FRAME_SCAN_MODE must be "full" or "sampled"');
+  return mode;
+};
+const shouldPreferRamCache = () => {
+  const raw=process.env.TDARR_PREFER_RAM_CACHE;
+  if(raw===undefined)return false;
+  const val=String(raw).trim().toLowerCase();
+  if(['1','true','yes','on'].includes(val))return true;
+  if(['0','false','no','off'].includes(val))return false;
+  throw Error('TDARR_PREFER_RAM_CACHE must be a boolean (1/0, true/false)');
+};
+const buildSampledReadIntervals = (duration) => {
+  const dur=Number(duration);
+  if(!Number.isFinite(dur)||dur<=30)return '0%+30';
+  const p25=Math.floor(dur*0.25),p50=Math.floor(dur*0.5),p75=Math.floor(dur*0.75),tail=Math.max(0,Math.floor(dur-3));
+  return `0%+2,${p25}%+2,${p50}%+2,${p75}%+2,${tail}%+3`;
+};
+const buildVideoPacketScanArguments = (file,index) => {
+  return ['-v','error','-select_streams',String(index),'-show_packets','-show_entries','packet=pts_time,pos,dts_time','-of','compact=p=0:nk=0',file];
+};
+const readCompactLineField = (text,key) => {
+  const token=`${key}=`;
+  let pos=0;
+  while(true){
+    const found=text.indexOf(token,pos);
+    if(found<0)return undefined;
+    if(found===0||text.charCodeAt(found-1)===124){
+      const valStart=found+token.length;
+      const bar=text.indexOf('|',valStart);
+      return bar<0?text.slice(valStart):text.slice(valStart,bar);
+    }
+    pos=found+1;
+  }
+};
 const withDecoderThreads = (argv,threads=getDecodeThreadCount()) => {
   const value=Number(threads);
   if(!Number.isSafeInteger(value)||value<1||value>16) throw Error('Decoder thread count must be an integer from 1 to 16');
@@ -500,21 +538,104 @@ const withDecoderThreads = (argv,threads=getDecodeThreadCount()) => {
   else args.splice(inputIndex,0,'-threads',String(value));
   return args;
 };
-const buildFrameScanArguments = (file,index,threads=getDecodeThreadCount()) => {
+const buildFrameScanArguments = (file,index,threads=getDecodeThreadCount(),readIntervals=null) => {
   const value=Number(threads);
   if(!Number.isSafeInteger(value)||value<1||value>16) throw Error('Frame scan thread count must be an integer from 1 to 16');
-  return ['-v','error','-threads',String(value),'-select_streams',String(index),'-show_frames','-show_entries','frame=best_effort_timestamp_time,pkt_pos,interlaced_frame,color_range,color_space,color_primaries,color_transfer:frame_side_data=side_data_type,red_x,red_y,green_x,green_y,blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance,max_content,max_average','-of','compact=p=1:nk=0',file];
+  const args=['-v','error','-threads',String(value),'-select_streams',String(index)];
+  if(typeof readIntervals==='string'&&readIntervals.trim()) args.push('-read_intervals',readIntervals.trim());
+  args.push('-show_frames','-show_entries','frame=best_effort_timestamp_time,pkt_pos,interlaced_frame,color_range,color_space,color_primaries,color_transfer:frame_side_data=side_data_type,red_x,red_y,green_x,green_y,blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance,max_content,max_average','-of','compact=p=1:nk=0',file);
+  return args;
+};
+const inspectVideoPackets = async (ffprobe, file, index, options={}) => {
+  let frames=0,fileBytes=0,lastPacketPosition=0,hasPacketPosition=false,maxTimestamp=0,hasTimestamp=false;
+  const timestamps=options.timestamps ? [] : null;
+  try { fileBytes=require('fs').statSync(file).size; } catch (_) {}
+  const expectedFrames=Number(options.expectedFrames),expectedDuration=Number(options.expectedDuration);
+  const onProgress=options.onProgress,assertUnchanged=options.assertUnchanged;
+  const scanStartedAt=Date.now();
+  let lastProgressAt=0,lastFpsSampleAt=scanStartedAt,lastFpsSampleFrames=0,lastFps=0;
+  const update=(complete=false)=>{
+    if(typeof assertUnchanged==='function')assertUnchanged();
+    if(typeof onProgress!=='function')return;
+    const now=Date.now(),elapsed=(now-lastFpsSampleAt)/1000;
+    if(elapsed>=0.25){
+      const delta=frames-lastFpsSampleFrames;
+      if(delta>0)lastFps=delta/elapsed;
+      lastFpsSampleAt=now;lastFpsSampleFrames=frames;
+    }
+    if(complete&&lastFps<=0){
+      const totalElapsed=Math.max(0.001,(now-scanStartedAt)/1000);
+      lastFps=frames/totalElapsed;
+    }
+    const hasFrameEstimate=Number.isSafeInteger(expectedFrames)&&expectedFrames>0;
+    const positionRatio=hasPacketPosition&&fileBytes>0?lastPacketPosition/fileBytes:NaN;
+    const timestampRatio=hasTimestamp&&expectedDuration>0?maxTimestamp/expectedDuration:NaN;
+    const progressRatio=complete?1:hasFrameEstimate?frames/expectedFrames:Number.isFinite(positionRatio)?positionRatio:timestampRatio;
+    try { const result=onProgress(frames,hasFrameEstimate?expectedFrames:0,complete,Math.round(lastFps*10)/10,progressRatio); if(result&&typeof result.catch==='function')result.catch(()=>{}); } catch (_) {}
+  };
+  update(false);
+  const argv=buildVideoPacketScanArguments(file,index);
+  let scannerDiagnostics='';
+  await runTimelineProcess(ffprobe,argv,line=>{
+    const text=String(line || '');
+    const ptsRaw=readCompactLineField(text,'pts_time'),dtsRaw=readCompactLineField(text,'dts_time');
+    if(ptsRaw===undefined&&dtsRaw===undefined)return;
+    frames++;
+    const posRaw=readCompactLineField(text,'pos');
+    const position=posRaw!==undefined&&posRaw!=='N/A'&&posRaw!==''?Number(posRaw):NaN;
+    if(Number.isFinite(position)&&position>=0){lastPacketPosition=Math.max(lastPacketPosition,position);hasPacketPosition=true;}
+    const pts=ptsRaw!==undefined&&ptsRaw!=='N/A'&&ptsRaw!==''?Number(ptsRaw):NaN;
+    if(timestamps)timestamps.push(pts);
+    const ts=Number.isFinite(pts)?pts:(dtsRaw!==undefined&&dtsRaw!=='N/A'&&dtsRaw!==''?Number(dtsRaw):NaN);
+    if(Number.isFinite(ts)){maxTimestamp=Math.max(maxTimestamp,ts);hasTimestamp=true;}
+    const now=Date.now();
+    if(frames===1||frames%1024===0||now-lastProgressAt>=1000){update(false);lastProgressAt=now;}
+  },null,(diagnostic,streaming=false)=>{
+    scannerDiagnostics=String(diagnostic || '');
+    if(streaming&&options.failFast&&isVerificationInfrastructureDiagnostic(scannerDiagnostics))
+      throw validationUnavailable(`Frame scanner could not complete: ${scannerDiagnostics.trim().slice(-800)}`);
+    if(streaming&&options.failFast&&isKnownVideoCorruptionDiagnostic(scannerDiagnostics)){
+      const prefix=options.scanRole==='source'?'[Source media corruption]':'[Candidate validation]';
+      throw Error(`${prefix} ${scannerDiagnostics.trim().slice(-800)}`);
+    }
+  });
+  if(isVerificationInfrastructureDiagnostic(scannerDiagnostics))throw validationUnavailable(`Frame scanner could not complete: ${scannerDiagnostics.trim().slice(-800)}`);
+  if(isKnownVideoCorruptionDiagnostic(scannerDiagnostics)){
+    const prefix=options.scanRole==='source'?'[Source media corruption]':'[Candidate validation]';
+    throw Error(`${prefix} ${scannerDiagnostics.trim().slice(-800)}`);
+  }
+  if(!frames)throw validationUnavailable('Video packet timeline unavailable');
+  if(timestamps&&timestamps.every(Number.isFinite))timestamps.sort((a,b)=>a-b);
+  update(true);
+  return {frames,timestamps:timestamps||undefined,duration:hasTimestamp?maxTimestamp:0};
 };
 const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
+  const scanMode=options.scanMode ?? getFrameScanMode();
+  if(scanMode!=='full'&&scanMode!=='sampled') throw Error('TDARR_FRAME_SCAN_MODE must be "full" or "sampled"');
   const scan={frames:0,interlaced:0,dovi:0,hdr10plus:0,otherDynamic:0};
   if (options.staticMetadata) {
     scan.staticInfo={mastering:null,light:null,conflict:false};
     if (options.allowIntroMasteringSplice) scan.staticInfo.allowIntroSplice=true;
   }
-  if (options.timestamps) scan.timestamps=[];
+  if (options.timestamps && scanMode==='full') scan.timestamps=[];
   if (options.expectedColor) scan.colorInfo={expected:options.expectedColor,conflict:false};
   const expectedFrames=Number(options.expectedFrames),onProgress=options.onProgress;
   const expectedDuration=Number(options.expectedDuration),assertUnchanged=options.assertUnchanged;
+  let packetScan=null;
+  if (scanMode==='sampled') {
+    packetScan=await inspectVideoPackets(ffprobe,file,index,{
+      timestamps:Boolean(options.timestamps),
+      expectedFrames,
+      expectedDuration,
+      scanRole:options.scanRole,
+      failFast:options.failFast,
+      assertUnchanged,
+      onProgress:typeof onProgress==='function' ? (frames,total,complete,fps,ratio)=>{
+        const scaledRatio=Number.isFinite(ratio)?Math.min(0.6,Math.max(0,ratio*0.6)):0;
+        onProgress(frames,total,false,fps,scaledRatio);
+      } : undefined
+    });
+  }
   let fileBytes=0,lastPacketPosition=0,hasPacketPosition=false,lastTimestamp=0;
   try { fileBytes=require('fs').statSync(file).size; } catch (_) {}
   const scanStartedAt=Date.now();
@@ -536,7 +657,8 @@ const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
     const hasFrameEstimate=Number.isSafeInteger(expectedFrames)&&expectedFrames>0;
     const positionRatio=hasPacketPosition&&fileBytes>0?lastPacketPosition/fileBytes:NaN;
     const timestampRatio=Number.isFinite(lastTimestamp)&&expectedDuration>0?lastTimestamp/expectedDuration:NaN;
-    const progressRatio=complete?1:hasFrameEstimate?scan.frames/expectedFrames:Number.isFinite(positionRatio)?positionRatio:timestampRatio;
+    const rawRatio=complete?1:hasFrameEstimate?scan.frames/expectedFrames:Number.isFinite(positionRatio)?positionRatio:timestampRatio;
+    const progressRatio=scanMode==='sampled'?(complete?1:0.6+0.4*Math.min(1,Math.max(0,Number.isFinite(rawRatio)?rawRatio:0))):rawRatio;
     try { const result=onProgress(scan.frames,hasFrameEstimate?expectedFrames:0,complete,Math.round(lastFps*10)/10,progressRatio); if (result && typeof result.catch==='function') result.catch(()=>{}); } catch (_) {}
   };
   const failOnKnownFrameMismatch=()=>{
@@ -550,34 +672,22 @@ const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
     if (options.sourceBasic==='sdr') validateSdrFrameSignaling(options.sourceBasic,scan,options.expectedColor);
   };
   update(false);
-  const readCompactField=(text,key)=>{
-    const token=`${key}=`;
-    let pos=0;
-    while(true){
-      const found=text.indexOf(token,pos);
-      if(found<0)return undefined;
-      if(found===0||text.charCodeAt(found-1)===124){
-        const valStart=found+token.length;
-        const bar=text.indexOf('|',valStart);
-        return bar<0?text.slice(valStart):text.slice(valStart,bar);
-      }
-      pos=found+1;
-    }
-  };
-  const argv=buildFrameScanArguments(file,index,options.threads ?? getDecodeThreadCount());
+  const effectiveDuration=Number.isFinite(expectedDuration)&&expectedDuration>0?expectedDuration:(packetScan?.duration || 0);
+  const readIntervals=scanMode==='sampled'?buildSampledReadIntervals(effectiveDuration):null;
+  const argv=buildFrameScanArguments(file,index,options.threads ?? getDecodeThreadCount(),readIntervals);
   let scannerDiagnostics='';
   await runTimelineProcess(ffprobe, argv, line=>{
     recordHdrFrame(line,scan);
     failOnKnownFrameMismatch();
     const text=String(line);
-    const posRaw=readCompactField(text,'pkt_pos');
+    const posRaw=readCompactLineField(text,'pkt_pos');
     const position=posRaw!==undefined&&posRaw!=='N/A'&&posRaw!==''?Number(posRaw):NaN;
     if(Number.isFinite(position)&&position>=0){lastPacketPosition=Math.max(lastPacketPosition,position);hasPacketPosition=true;}
     let timestamp=NaN;
     if(scan.timestamps){
       if(scan.timestamps.length)timestamp=scan.timestamps[scan.timestamps.length-1];
     }else{
-      const tsRaw=readCompactField(text,'best_effort_timestamp_time');
+      const tsRaw=readCompactLineField(text,'best_effort_timestamp_time');
       timestamp=tsRaw!==undefined&&tsRaw!=='N/A'&&tsRaw!==''?Number(tsRaw):NaN;
     }
     if(Number.isFinite(timestamp))lastTimestamp=Math.max(lastTimestamp,timestamp);
@@ -601,12 +711,14 @@ const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
   if (scan.staticInfo?.introSplice && !scan.staticInfo.conflict) {
     const splice=scan.staticInfo.introSplice;
     const postSpliceFrames=scan.frames-splice.introFrames;
-    const ratioOk=scan.frames>=1000 ? (splice.introFrames/scan.frames)<=0.01 : postSpliceFrames>=splice.introFrames*3;
+    const totalFramesForSplice=scanMode==='sampled'?packetScan.frames:scan.frames;
+    const totalPostSplice=totalFramesForSplice-splice.introFrames;
+    const ratioOk=totalFramesForSplice>=1000 ? (splice.introFrames/totalFramesForSplice)<=0.01 : totalPostSplice>=splice.introFrames*3;
     if (!(splice.introFrames>=1 && splice.mainFrames>=1 && postSpliceFrames>=splice.introFrames*3 && ratioOk)) {
       scan.staticInfo.conflict=true;
       if (options.failFast) throw Error('Conflicting or changing static HDR metadata in decoded frames');
     } else {
-      splice.postSpliceFrames=postSpliceFrames;
+      splice.postSpliceFrames=totalPostSplice;
     }
   }
   if (scan.staticInfo) {
@@ -616,6 +728,12 @@ const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
     delete scan.staticInfo.lightFrames;
     delete scan.staticInfo.initialLight;
     delete scan.staticInfo.lastLight;
+  }
+  if (scanMode==='sampled') {
+    scan.sampledFrames=scan.frames;
+    scan.frames=packetScan.frames;
+    scan.scanMode='sampled';
+    if (options.timestamps) scan.timestamps=packetScan.timestamps;
   }
   update(true);
   return scan;

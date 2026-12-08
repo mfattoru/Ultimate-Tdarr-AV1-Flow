@@ -325,3 +325,21 @@ test('getSubtitleTimelineFilterOptions skips 2-byte empty tx3g clear packets onl
  assert.deepEqual(getSubtitleTimelineFilterOptions('mov_text','ass'),{ignoreEmptySubtitleMaxBytes:0});
  assert.deepEqual(getSubtitleTimelineFilterOptions(undefined,'subrip'),{ignoreEmptySubtitleMaxBytes:0});
 });
+
+test('V16.20 filterSubtitleScanDiagnostics strips benign attached-image diagnostics and keeps real errors',()=>{
+ const {filterSubtitleScanDiagnostics}=require('../src/subtitle_timing');
+ assert.equal(typeof filterSubtitleScanDiagnostics,'function');
+ const withCover=[{index:0,codec_type:'video',codec_name:'av1'},{index:9,codec_type:'video',codec_name:'mjpeg',disposition:{attached_pic:1}}];
+ assert.equal(filterSubtitleScanDiagnostics('[mjpeg @ 0x5571d7087700] bits 254 is invalid\n',withCover),'');
+ assert.equal(filterSubtitleScanDiagnostics('[png @ 0x1234abcd] invalid chunk\n',[{index:9,codec_type:'video',codec_name:'png'}]),'');
+ assert.equal(
+  filterSubtitleScanDiagnostics('[mjpeg @ 0x5571d7087700] bits 254 is invalid\n[matroska,webm @ 0x1234] Read error at pos. 99\n',withCover),
+  '[matroska,webm @ 0x1234] Read error at pos. 99'
+ );
+ assert.equal(
+  filterSubtitleScanDiagnostics('[mjpeg @ 0x5571d7087700] bits 254 is invalid',[{index:0,codec_type:'video',codec_name:'h264'}]),
+  '[mjpeg @ 0x5571d7087700] bits 254 is invalid'
+ );
+ assert.equal(filterSubtitleScanDiagnostics('',withCover),'');
+ assert.equal(filterSubtitleScanDiagnostics(null,withCover),'');
+});

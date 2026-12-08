@@ -266,4 +266,19 @@ function getSubtitleTimelineFilterOptions(sourceCodec, outputCodec) {
     : {ignoreEmptySubtitleMaxBytes: 0};
 }
 
-if (typeof module !== 'undefined') module.exports = {createSubtitleTimingPrecheck,parseSubtitlePacketLine,readSubtitlePackets,reconstructAssSubtitleFile,validateCopiedSubtitlePackets,getSubtitleTimelineFilterOptions};
+function filterSubtitleScanDiagnostics(diagnostic, streams = []) {
+  const raw = String(diagnostic || '').trim();
+  if (!raw) return '';
+  const hasImageStream = Array.isArray(streams) && streams.some(s =>
+    s?.disposition?.attached_pic === 1
+    || ['mjpeg', 'png', 'bmp', 'webp', 'gif'].includes(String(s?.codec_name || '').toLowerCase())
+  );
+  if (!hasImageStream) return raw;
+  return raw
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line && !/^\[(?:mjpeg|png|bmp|webp|gif)\s+@\s+0x[0-9a-f]+\]/i.test(line))
+    .join('\n');
+}
+
+if (typeof module !== 'undefined') module.exports = {createSubtitleTimingPrecheck,parseSubtitlePacketLine,readSubtitlePackets,reconstructAssSubtitleFile,validateCopiedSubtitlePackets,getSubtitleTimelineFilterOptions,filterSubtitleScanDiagnostics};

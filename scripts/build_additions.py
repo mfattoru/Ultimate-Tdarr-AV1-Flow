@@ -33,8 +33,12 @@ e=e[:a]+'''  try {
   const reservedOutputBytes = ((originalSnapshot.size * 5n + 3n) / 4n) + 64n * 1024n * 1024n;
   const maxOutputBytes = reservedOutputBytes - 32n * 1024n * 1024n;
   const candidates = [];
-  // Prefer bounded /dev/shm when capacity allows; configured disk paths remain fallbacks.
-  for (const candidate of ["/dev/shm", process.env.TDARR_DEDICATED_CACHE, args.variables?.user?.dedicated_cache_dir, args.workDir, "/transcode_cache", "/temp", "/mnt/cache", "/app/unmappedNodeCache"]) {
+  const preferRamCache = shouldPreferRamCache();
+  if (!preferRamCache) log("[Cache reservation] Skipping /dev/shm (TDARR_PREFER_RAM_CACHE disabled); using disk cache paths only.");
+  // Prefer bounded /dev/shm when capacity and TDARR_PREFER_RAM_CACHE allow; configured disk paths remain fallbacks.
+  const diskCandidates = [process.env.TDARR_DEDICATED_CACHE, args.variables?.user?.dedicated_cache_dir, args.workDir, "/transcode_cache", "/temp", "/mnt/cache", "/app/unmappedNodeCache"];
+  const candidateSearchOrder = preferRamCache ? ["/dev/shm", ...diskCandidates] : diskCandidates;
+  for (const candidate of candidateSearchOrder) {
     if (typeof candidate !== "string" || !path.isAbsolute(candidate) || !fs.existsSync(candidate)) continue;
     try {
       const real = fs.realpathSync(candidate);

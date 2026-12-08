@@ -91,7 +91,10 @@ const validateVideoPacketDts=(source,candidate)=>{
   const before=source?.outputDtsNonIncreasingCount,after=candidate?.outputDtsNonIncreasingCount;
   if(!Number.isSafeInteger(before)||before<0||!Number.isSafeInteger(after)||after<0)
     throw validationUnavailable('Video packet DTS ordering could not be measured');
-  if(after>before)throw validationFailure('inconclusive','timelines','video_packet_dts_unverified',`Candidate video has ${after} non-increasing DTS transitions; source has ${before}. Review packet timing before replacement.`);
+  const beforeBack=Number.isSafeInteger(source?.outputDtsBackwardCount)&&source.outputDtsBackwardCount>=0?source.outputDtsBackwardCount:0;
+  const afterBack=Number.isSafeInteger(candidate?.outputDtsBackwardCount)&&candidate.outputDtsBackwardCount>=0?candidate.outputDtsBackwardCount:0;
+  const subMsSteps=Number.isSafeInteger(source?.subMsDtsSteps)&&source.subMsDtsSteps>0?source.subMsDtsSteps:0;
+  if(afterBack>beforeBack||after>before+subMsSteps)throw validationFailure('inconclusive','timelines','video_packet_dts_unverified',`Candidate video has ${after} non-increasing DTS transitions; source has ${before}. Review packet timing before replacement.`);
 };
 const validateRetainedAttachments=(sourceStreams,candidateStreams,sourceIndices)=>{
   if(!Array.isArray(sourceStreams)||!Array.isArray(candidateStreams)||!Array.isArray(sourceIndices))
@@ -241,6 +244,8 @@ const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, o
       missingTimestampCount: 0,
       previousDts: null,
       outputDtsNonIncreasingCount: 0,
+      outputDtsBackwardCount: 0,
+      subMsDtsSteps: 0,
       missingDtsCount: 0,
       missingPtsPackets: [],
       missingTimestampPackets: [],
@@ -329,7 +334,14 @@ const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, o
     const sizeRaw = state.ignoreEmptySubtitleMaxBytes > 0 ? readCompactField(text, 'size') : undefined;
     const packetSize = sizeRaw !== undefined && sizeRaw !== 'N/A' && sizeRaw !== '' ? Number(sizeRaw) : NaN;
     if (Number.isFinite(dts)) {
-      if (state.previousDts !== null && dts <= state.previousDts) state.outputDtsNonIncreasingCount++;
+      if (state.previousDts !== null) {
+        if (dts <= state.previousDts) {
+          state.outputDtsNonIncreasingCount++;
+          if (dts < state.previousDts) state.outputDtsBackwardCount++;
+        } else if (dts - state.previousDts <= 0.001 + 1e-6) {
+          state.subMsDtsSteps++;
+        }
+      }
       state.previousDts = dts;
     } else state.missingDtsCount++;
     if (!Number.isFinite(pts)) {
@@ -371,6 +383,8 @@ const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, o
       packets: state.count,
       totalPackets: state.packetCount,
       outputDtsNonIncreasingCount: state.outputDtsNonIncreasingCount,
+      outputDtsBackwardCount: state.outputDtsBackwardCount,
+      subMsDtsSteps: state.subMsDtsSteps,
       missingDtsCount: state.missingDtsCount,
       missingPtsCount: state.missingPtsCount,
       missingPtsPackets: state.missingPtsPackets,

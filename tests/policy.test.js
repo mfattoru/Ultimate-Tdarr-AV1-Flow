@@ -413,7 +413,7 @@ test('frame inspection uses real ffprobe output and counts decoded frames',async
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'v5-frames-')),file=path.join(dir,'test.mkv');
  try {
    child.execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=12:duration=2','-c:v','libx264','-y',file],{stdio:'ignore'});
-   assert.deepEqual(await p.testScanFrames('ffprobe',file,0),{frames:24,interlaced:0,dovi:0,hdr10plus:0,otherDynamic:0});
+   assert.deepEqual(await p.testScanFrames('ffprobe',file,0,{scanMode:'full'}),{frames:24,interlaced:0,dovi:0,hdr10plus:0,otherDynamic:0});
  } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -566,7 +566,7 @@ test('full source scan classifies known H264 NAL corruption despite zero exit',a
   fs.writeFileSync(media,'fixture');
   fs.writeFileSync(ffprobe,'#!/usr/bin/env node\nprocess.stdout.write("frame|best_effort_timestamp_time=0|interlaced_frame=0\\n");\nprocess.stderr.write("[h264] Invalid NAL unit size (999 > 8)\\n");\n');
   fs.chmodSync(ffprobe,0o755);
-  await assert.rejects(()=>p.testScanFrames(ffprobe,media,0,{scanRole:'source'}),/Source media corruption.*Invalid NAL unit size/i);
+  await assert.rejects(()=>p.testScanFrames(ffprobe,media,0,{scanMode:'full',scanRole:'source'}),/Source media corruption.*Invalid NAL unit size/i);
  } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -577,7 +577,7 @@ test('full source scan accepts benign stderr when frames are valid',async()=>{
   fs.writeFileSync(media,'fixture');
   fs.writeFileSync(ffprobe,'#!/usr/bin/env node\nprocess.stdout.write("frame|best_effort_timestamp_time=0|interlaced_frame=0\\n");\nprocess.stderr.write("[matroska] non-fatal metadata note\\n");\n');
   fs.chmodSync(ffprobe,0o755);
-  const scan=await p.testScanFrames(ffprobe,media,0);
+  const scan=await p.testScanFrames(ffprobe,media,0,{scanMode:'full'});
   assert.equal(scan.frames,1);
  } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
@@ -1339,7 +1339,7 @@ test('fast frame parser preserves bare FRAME markers, first-match color semantic
  fs.chmodSync(fakeFfprobe,0o755);
  const updates=[];
  try{
-  const s=await p.testScanFrames(fakeFfprobe,fakeProbe,0,{expectedDuration:1,timestamps:false,onProgress:(frames,_t,complete,_fps,ratio)=>updates.push({frames,complete,ratio})});
+  const s=await p.testScanFrames(fakeFfprobe,fakeProbe,0,{scanMode:'full',expectedDuration:1,timestamps:false,onProgress:(frames,_t,complete,_fps,ratio)=>updates.push({frames,complete,ratio})});
   assert.equal(s.frames,2);
   assert.equal(s.timestamps,undefined);
   assert.equal(updates.at(-1).complete,true);
@@ -1391,7 +1391,7 @@ test('bounded intro-splice HDR10 mastering normalizer accepts uniform main featu
    fs.writeFileSync(outFile,lines.join('\n')+'\n');
    fs.writeFileSync(scriptPath,`#!/bin/sh\nexec cat '${outFile.replace(/'/g,"'\\''")}'\n`);
    fs.chmodSync(scriptPath,0o755);
-   return await p.testScanFrames(scriptPath,dummyMedia,0,{staticMetadata:true,timestamps:true,failFast:true,scanRole:allowIntro?'source':'candidate',allowIntroMasteringSplice:allowIntro});
+   return await p.testScanFrames(scriptPath,dummyMedia,0,{scanMode:'full',staticMetadata:true,timestamps:true,failFast:true,scanRole:allowIntro?'source':'candidate',allowIntroMasteringSplice:allowIntro});
   };
 
   const validLines=[];
@@ -1572,7 +1572,7 @@ test('mid-movie varying CLL normalizes to presentation-wide peak when mastering 
    fs.writeFileSync(outFile,lines.join('\n')+'\n');
    fs.writeFileSync(scriptPath,`#!/bin/sh\nexec cat '${outFile.replace(/'/g,"'\\''")}'\n`);
    fs.chmodSync(scriptPath,0o755);
-   return await p.testScanFrames(scriptPath,dummyMedia,0,{staticMetadata:true,timestamps:true,failFast:true,scanRole:allowIntro?'source':'candidate',allowIntroMasteringSplice:allowIntro});
+   return await p.testScanFrames(scriptPath,dummyMedia,0,{scanMode:'full',staticMetadata:true,timestamps:true,failFast:true,scanRole:allowIntro?'source':'candidate',allowIntroMasteringSplice:allowIntro});
   };
 
   // 1. Hellboy (2004) pattern: uniform mastering (4000 nits), CLL dips mid-movie (9121/1265 -> 3646/166 -> 9121/1265)
@@ -1669,4 +1669,143 @@ test('V16.16 DV7/8.1 Level 6 frame count tolerates 1-2 missing RPU frames while 
  assert.throws(()=>p.testReconcileDolbyLevel6FrameCount('dovi7_hdr10',205957,205960),/Dolby Level 6 frame count mismatch \(205957 \/ 205960\)/);
  assert.throws(()=>p.testReconcileDolbyLevel6FrameCount('dovi7_hdr10',205961,205960),/Dolby Level 6 frame count mismatch \(205961 \/ 205960\)/);
  assert.throws(()=>p.testReconcileDolbyLevel6FrameCount('dovi7_hdr10',49,50),/Dolby Level 6 frame count mismatch \(49 \/ 50\)/);
+});
+
+test('V16.19 frame scan mode and RAM cache env flags default safely and validate inputs',()=>{
+ assert.equal(typeof p.testFrameScanMode,'function','getFrameScanMode hook is missing');
+ assert.equal(typeof p.testPreferRamCache,'function','shouldPreferRamCache hook is missing');
+ assert.equal(typeof p.testSampledReadIntervals,'function','buildSampledReadIntervals hook is missing');
+ assert.equal(typeof p.testVideoPacketScanArgs,'function','buildVideoPacketScanArguments hook is missing');
+
+ const prevMode=process.env.TDARR_FRAME_SCAN_MODE;
+ const prevRam=process.env.TDARR_PREFER_RAM_CACHE;
+ try {
+  delete process.env.TDARR_FRAME_SCAN_MODE;
+  assert.equal(p.testFrameScanMode(),'sampled');
+  process.env.TDARR_FRAME_SCAN_MODE='full';
+  assert.equal(p.testFrameScanMode(),'full');
+  process.env.TDARR_FRAME_SCAN_MODE=' SAMPLED ';
+  assert.equal(p.testFrameScanMode(),'sampled');
+  for(const bad of ['fast','','1','true']) {
+   process.env.TDARR_FRAME_SCAN_MODE=bad;
+   assert.throws(()=>p.testFrameScanMode(),/TDARR_FRAME_SCAN_MODE/);
+  }
+
+  delete process.env.TDARR_PREFER_RAM_CACHE;
+  assert.equal(p.testPreferRamCache(),false);
+  for(const truthy of ['1','true','YES',' on ']) {
+   process.env.TDARR_PREFER_RAM_CACHE=truthy;
+   assert.equal(p.testPreferRamCache(),true);
+  }
+  for(const falsy of ['0','false','NO',' off ']) {
+   process.env.TDARR_PREFER_RAM_CACHE=falsy;
+   assert.equal(p.testPreferRamCache(),false);
+  }
+  for(const bad of ['maybe','','2']) {
+   process.env.TDARR_PREFER_RAM_CACHE=bad;
+   assert.throws(()=>p.testPreferRamCache(),/TDARR_PREFER_RAM_CACHE/);
+  }
+ } finally {
+  if(prevMode===undefined)delete process.env.TDARR_FRAME_SCAN_MODE;else process.env.TDARR_FRAME_SCAN_MODE=prevMode;
+  if(prevRam===undefined)delete process.env.TDARR_PREFER_RAM_CACHE;else process.env.TDARR_PREFER_RAM_CACHE=prevRam;
+ }
+
+ assert.equal(p.testSampledReadIntervals(0),'0%+30');
+ assert.equal(p.testSampledReadIntervals(NaN),'0%+30');
+ assert.equal(p.testSampledReadIntervals(25),'0%+30');
+ assert.equal(p.testSampledReadIntervals(3600),'0%+2,900%+2,1800%+2,2700%+2,3597%+3');
+
+ const fullArgs=p.testFrameScanArgs('/media/example.mkv',0,4);
+ assert.equal(fullArgs.includes('-read_intervals'),false);
+ const sampledArgs=p.testFrameScanArgs('/media/example.mkv',0,4,'0%+2,900%+2');
+ const riIndex=sampledArgs.indexOf('-read_intervals');
+ assert.ok(riIndex>=0&&sampledArgs[riIndex+1]==='0%+2,900%+2');
+ assert.equal(sampledArgs[riIndex+2],'-show_frames');
+ assert.deepEqual(p.testVideoPacketScanArgs('/media/example.mkv',0),['-v','error','-select_streams','0','-show_packets','-show_entries','packet=pts_time,pos,dts_time','-of','compact=p=0:nk=0','/media/example.mkv']);
+});
+
+test('V16.19 sampled frame scan combines full packet timeline with multi-point frame inspection',async()=>{
+ assert.equal(typeof p.testScanFrames,'function');
+ assert.equal(typeof p.testScanPackets,'function');
+ const os=require('node:os');
+ const tempDir=fs.mkdtempSync(path.join(os.tmpdir(),'v1619-sampled-scan-'));
+ try {
+  const dummy=path.join(tempDir,'movie.mkv');
+  fs.writeFileSync(dummy,'x'.repeat(4096));
+  const invocationsLog=path.join(tempDir,'invocations.log');
+  const scriptPath=path.join(tempDir,'fake-ffprobe.js');
+  const script=`const fs=require('node:fs');
+const args=process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(invocationsLog)},JSON.stringify(args)+'\\n');
+if(args.includes('-show_packets')){
+  // Emit 120 out-of-decode-order B-frame packets covering 5 seconds
+  const order=[0,2,1,3,4,6,5,7];
+  const lines=[];
+  for(let b=0;b<15;b++){
+    for(const offset of order){
+      const idx=b*8+offset;
+      lines.push('pts_time='+(idx/24).toFixed(6)+'|dts_time='+(idx/24).toFixed(6)+'|pos='+(100+idx*32));
+    }
+  }
+  process.stdout.write(lines.join('\\n')+'\\n');
+} else if(args.includes('-show_frames')){
+  if(!args.includes('-read_intervals')) process.exit(2);
+  const lines=[];
+  for(let i=0;i<24;i++){
+    lines.push('frame|best_effort_timestamp_time='+(i/24).toFixed(6)+'|pkt_pos='+(100+i*32)+'|interlaced_frame=0|color_range=tv|color_space=bt2020nc|color_primaries=bt2020|color_transfer=smpte2084|side_datum/mastering_display_metadata:side_data_type=Mastering display metadata|side_datum/mastering_display_metadata:red_x=34000/50000|side_datum/mastering_display_metadata:red_y=16000/50000|side_datum/mastering_display_metadata:green_x=13250/50000|side_datum/mastering_display_metadata:green_y=34500/50000|side_datum/mastering_display_metadata:blue_x=7500/50000|side_datum/mastering_display_metadata:blue_y=3000/50000|side_datum/mastering_display_metadata:white_point_x=15635/50000|side_datum/mastering_display_metadata:white_point_y=16450/50000|side_datum/mastering_display_metadata:min_luminance=50/10000|side_datum/mastering_display_metadata:max_luminance=40000000/10000|side_datum/content_light_level_metadata:side_data_type=Content light level metadata|side_datum/content_light_level_metadata:max_content=1000|side_datum/content_light_level_metadata:max_average=400');
+  }
+  process.stdout.write(lines.join('\\n')+'\\n');
+}`;
+  fs.writeFileSync(scriptPath,`#!${process.execPath}\n${script}`,{mode:0o755});
+
+  const scan=await p.testScanFrames(scriptPath,dummy,0,{
+   scanMode:'sampled',
+   staticMetadata:true,
+   timestamps:true,
+   failFast:true,
+   expectedDuration:120,
+   expectedFrames:120,
+   expectedColor:{color_range:'tv',color_space:'bt2020nc',color_primaries:'bt2020',color_transfer:'smpte2084'}
+  });
+  assert.equal(scan.scanMode,'sampled');
+  assert.equal(scan.frames,120,'frames count must reflect full packet timeline');
+  assert.equal(scan.sampledFrames,24,'sampledFrames must record decoded window frame count');
+  assert.equal(scan.timestamps.length,120);
+  for(let i=1;i<scan.timestamps.length;i++) assert.ok(scan.timestamps[i]>=scan.timestamps[i-1],'packet timestamps must be sorted in presentation order');
+  assert.equal(scan.staticInfo.mastering.max_luminance,'40000000/10000');
+  assert.equal(Number(scan.staticInfo.light.max_content),1000);
+  const recorded=fs.readFileSync(invocationsLog,'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(recorded.length,2,'sampled scan must invoke packet scan then sampled frame scan');
+  assert.ok(recorded[0].includes('-show_packets'));
+  assert.ok(recorded[1].includes('-read_intervals'));
+  assert.equal(recorded[1][recorded[1].indexOf('-read_intervals')+1],'0%+2,30%+2,60%+2,90%+2,117%+3');
+
+  // Drift or frame count mismatch in packet timeline still fails compareVideoTimestamps
+  p.testCompareTimes(scan,{...scan,timestamps:[...scan.timestamps]});
+  assert.throws(()=>p.testCompareTimes(scan,{...scan,frames:119,timestamps:scan.timestamps.slice(0,119)}),/frame count differs/);
+  const drifted=[...scan.timestamps];drifted[50]+=0.2;
+  assert.throws(()=>p.testCompareTimes(scan,{...scan,timestamps:drifted}),/timestamp differs/);
+
+  // Interlaced frame in sampled window still fails fast
+  const badInterlace=path.join(tempDir,'fake-interlaced.js');
+  fs.writeFileSync(badInterlace,`#!${process.execPath}\nconst args=process.argv.slice(2);\nif(args.includes('-show_packets')){console.log('pts_time=0.000000|dts_time=0.000000|pos=100');} else {console.log('frame|best_effort_timestamp_time=0.000000|pkt_pos=100|interlaced_frame=1');}`,{mode:0o755});
+  await assert.rejects(()=>p.testScanFrames(badInterlace,dummy,0,{scanMode:'sampled',failFast:true,expectedDuration:10}),/Interlaced video frames are unsupported/);
+
+  // Corruption diagnostic in packet scan still fails as source media corruption
+  const badPacket=path.join(tempDir,'fake-corrupt-pkt.js');
+  fs.writeFileSync(badPacket,`#!${process.execPath}\nconsole.error('[h264] Invalid NAL unit size (999 > 8)');console.log('pts_time=0.000000|dts_time=0.000000|pos=100');`,{mode:0o755});
+  await assert.rejects(()=>p.testScanFrames(badPacket,dummy,0,{scanMode:'sampled',failFast:true,scanRole:'source',expectedDuration:10}),/\[Source media corruption\]/);
+
+  // Real ffprobe verification on >30s B-frame Matroska stream confirms comma-separated -read_intervals + packet parity
+  const child=require('node:child_process');
+  const realSrc=path.join(tempDir,'real-40s.mkv');
+  child.execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=24:duration=40','-an','-c:v','libx264','-preset','ultrafast','-bf','2','-y',realSrc],{stdio:'ignore'});
+  const fullReal=await p.testScanFrames('ffprobe',realSrc,0,{scanMode:'full',timestamps:true,expectedDuration:40});
+  const sampledReal=await p.testScanFrames('ffprobe',realSrc,0,{scanMode:'sampled',timestamps:true,expectedDuration:40});
+  assert.equal(sampledReal.frames,fullReal.frames);
+  assert.ok(sampledReal.sampledFrames<sampledReal.frames,'sampled mode must decode fewer frames than full mode on 40s video');
+  assert.doesNotThrow(()=>p.testCompareTimes(fullReal,sampledReal),'sampled packet timestamps must match full decoded frame timestamps');
+ } finally {
+  fs.rmSync(tempDir,{recursive:true,force:true});
+ }
 });

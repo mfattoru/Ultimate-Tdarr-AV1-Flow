@@ -86,15 +86,17 @@ function load({sourceDiagnosticChunks,qsvValidationFailure=false,qsvTimestampFai
         queueMicrotask(()=>{proc.stdout.end(lines.join('\n')+'\n');proc.stderr.end();proc.emit('close',0,null);});
         return proc;
       }
-      if(matchedSubFramePtsTie&&cmd==='ffprobe'&&args.includes('-show_frames')&&args.includes('compact=p=1:nk=0')){
+      if(matchedSubFramePtsTie&&cmd==='ffprobe'&&((args.includes('-show_frames')&&args.includes('compact=p=1:nk=0'))||(args.includes('-show_packets')&&args.includes('packet=pts_time,dts_time,pos')))){
         const {EventEmitter}=require('node:events');const {PassThrough}=require('node:stream');
         const process=new EventEmitter();process.stdout=new PassThrough();process.stderr=new PassThrough();process.kill=()=>{};
-        const target=args[args.length-1],isSrc=target===inputPath;
+        const target=args[args.length-1],isSrc=target===inputPath,isPkt=args.includes('-show_packets');
         const lines=[];
         for(let i=0;i<96;i++){
           let pts=(i/24).toFixed(6);
           if(i===20)pts=(isSrc?19/24+0.001:19/24).toFixed(6);
-          lines.push(`frame|best_effort_timestamp_time=${pts}|pkt_pos=${1024+i*512}|interlaced_frame=0|color_range=tv|color_space=bt709|color_primaries=bt709|color_transfer=bt709`);
+          lines.push(isPkt
+            ? `pts_time=${pts}|dts_time=${pts}|pos=${1024+i*512}`
+            : `frame|best_effort_timestamp_time=${pts}|pkt_pos=${1024+i*512}|interlaced_frame=0|color_range=tv|color_space=bt709|color_primaries=bt709|color_transfer=bt709`);
         }
         queueMicrotask(()=>{process.stdout.end(lines.join('\n')+'\n');process.stderr.end();process.emit('close',0,null);});
         return process;
@@ -642,7 +644,7 @@ test('precheck begins at 100 percent current and estimated size and worker statu
  const x=load(),args=argsFor(source),updates=[];args.updateWorker=u=>updates.push(u);
  const r=await run(x,args);assert.equal(r.outputNumber,1);
  const sourceSizeGiB=fs.statSync(source).size/(1024*1024*1024);
- const precheck=updates.find(u=>u.status==='Precheck: full source video scan');
+ const precheck=updates.find(u=>u.status==='Precheck: packet + sampled source scan'||u.status==='Precheck: full source video scan');
  assert.ok(precheck,'source frame scan should publish its phase in Tdarr worker status');
  assert.equal(precheck.originalFileSizeInGbytes,sourceSizeGiB);
  assert.equal(precheck.outputFileSizeInGbytes,sourceSizeGiB);
@@ -1059,7 +1061,7 @@ test('QSV encode allocates proportional progress across source scan, encode, and
  const percentages=progressUpdates.map(p=>Number(p.percentage)).filter(Number.isFinite);
  assert.ok(percentages.length>=5,'expected multi-phase worker progress updates');
  for(let i=1;i<percentages.length;i++) assert.ok(percentages[i]>=percentages[i-1],`progress went backwards at index ${i}: ${percentages[i-1]} -> ${percentages[i]}`);
- const srcMax=Math.max(...progressUpdates.filter(p=>p.status==='Precheck: full source video scan').map(p=>Number(p.percentage)));
+ const srcMax=Math.max(...progressUpdates.filter(p=>p.status==='Precheck: packet + sampled source scan'||p.status==='Precheck: full source video scan').map(p=>Number(p.percentage)));
  const encMax=Math.max(...progressUpdates.filter(p=>/Encoding: Arc QSV AV1/.test(String(p.status||''))).map(p=>Number(p.percentage)));
  assert.ok(srcMax>15,`expected source video scan budget >15% on QSV route, got ${srcMax}`);
  assert.ok(encMax<65,`expected QSV encode end <65% leaving room for candidate scan & decode, got ${encMax}`);
@@ -1376,4 +1378,59 @@ test('mid-movie varying CLL normalizes to presentation-wide peak on QSV and SVT-
  const qsvClIdx=qsvCmd.args.indexOf('-content_light');
  assert.ok(qsvClIdx>=0&&qsvClIdx<qsvCmd.args.indexOf('-i'),'-content_light must precede -i on av1_qsv');
  assert.equal(qsvCmd.args[qsvClIdx+1],'9121,1265');
+});
+
+test('V16.19 TDARR_FRAME_SCAN_MODE=sampled completes end-to-end encode/validation and isolates precheck cache from full mode',async()=>{
+ const library=path.join(dir,'sampled-cache-library');fs.mkdirSync(library,{recursive:true});
+ const input=path.join(library,'sampled-source.mkv');fs.copyFileSync(source,input);
+ const prevMode=process.env.TDARR_FRAME_SCAN_MODE;
+ try {
+  process.env.TDARR_FRAME_SCAN_MODE='sampled';
+  const first=load({inputPath:input,qsvValidationFailure:true,cpuValidationFailure:true});
+  const firstArgs=argsFor(input,first.logs);firstArgs.librarySettings.folder=library;
+  const firstResult=await run(first,firstArgs);
+  assert.equal(firstResult.outputNumber,2);
+  assert.ok(first.logs.some(line=>line.includes('sampled frame scan')),'sampled mode must log sampled frame scan');
+  assert.ok(firstArgs.variables.user.quarantine_entry,'sampled mode must still quarantine completed candidates');
+
+  // Switching back to full mode must miss the sampled precheck cache and run full scan
+  process.env.TDARR_FRAME_SCAN_MODE='full';
+  const second=load({inputPath:input,qsvValidationFailure:true,cpuValidationFailure:true});
+  const secondArgs=argsFor(input,second.logs);secondArgs.librarySettings.folder=library;
+  const secondResult=await run(second,secondArgs);
+  assert.equal(secondResult.outputNumber,2);
+  assert.equal(second.logs.some(line=>line.includes('[Source precheck] Reused')),false,'full mode must not reuse sampled precheck cache');
+
+  // Running sampled mode on a clean encode succeeds
+  process.env.TDARR_FRAME_SCAN_MODE='sampled';
+  const clean=load({inputPath:input});
+  const cleanArgs=argsFor(input,clean.logs);cleanArgs.librarySettings.folder=library;
+  const cleanResult=await run(clean,cleanArgs);
+  assert.equal(cleanResult.outputNumber,1,cleanArgs.variables.user.failure_reason||clean.logs.slice(-8).join('\n'));
+ } finally {
+  if(prevMode===undefined)delete process.env.TDARR_FRAME_SCAN_MODE;else process.env.TDARR_FRAME_SCAN_MODE=prevMode;
+ }
+});
+
+test('V16.19 TDARR_PREFER_RAM_CACHE defaults to off and skips /dev/shm',async()=>{
+ const prevRam=process.env.TDARR_PREFER_RAM_CACHE;
+ try {
+  delete process.env.TDARR_PREFER_RAM_CACHE;
+  const xDefault=load({});
+  const aDefault=argsFor(source,xDefault.logs);
+  const resDefault=await run(xDefault,aDefault);
+  assert.equal(resDefault.outputNumber,1,aDefault.variables.user.failure_reason||xDefault.logs.slice(-8).join('\n'));
+  assert.ok(xDefault.logs.some(line=>line.includes('TDARR_PREFER_RAM_CACHE disabled')),'must skip /dev/shm by default when TDARR_PREFER_RAM_CACHE is unset');
+  assert.ok(xDefault.logs.some(line=>line.includes('(disk)')),'must reserve on a disk cache path');
+
+  process.env.TDARR_PREFER_RAM_CACHE='0';
+  const x=load({});
+  const a=argsFor(source,x.logs);
+  const res=await run(x,a);
+  assert.equal(res.outputNumber,1,a.variables.user.failure_reason||x.logs.slice(-8).join('\n'));
+  assert.ok(x.logs.some(line=>line.includes('TDARR_PREFER_RAM_CACHE disabled')),'must log when /dev/shm is skipped due to TDARR_PREFER_RAM_CACHE=0');
+  assert.ok(x.logs.some(line=>line.includes('(disk)')),'must reserve on a disk cache path');
+ } finally {
+  if(prevRam===undefined)delete process.env.TDARR_PREFER_RAM_CACHE;else process.env.TDARR_PREFER_RAM_CACHE=prevRam;
+ }
 });
