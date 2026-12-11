@@ -612,6 +612,7 @@ one('  const vCodec = (mainVideo.codec_name || "").toLowerCase();', '''  const m
   try {
     selectedQuality=selectQualityValue();
     frameScanMode=getFrameScanMode();
+    frameScanMode=resolveSourceFrameScanMode(inputPath,args.inputFileObj?.ffProbeData?.format?.format_name,mainVideo,frameScanMode);
     shouldPreferRamCache();
     // These checks depend only on the probed stream header. Ignore field_order
     // here because the full decoded-frame scan remains authoritative for it.
@@ -877,7 +878,13 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
       const copyHdrRequirements = hdrFrameMetadataRequirements(sourceHdrCopy, expected.optionalHdrStatic);
       checkHdrFrameStatic(sourceHdrCopy, outputFrameScan, copyHdrRequirements.requireLight, copyHdrRequirements.requireMastering);
     } else {
-      validateHdr10(expected.sourceHdr, video[0]);
+      const outputSide = [...(video[0].side_data_list || [])];
+      if (!outputFrameScan?.staticInfo?.conflict) {
+        if (outputFrameScan?.staticInfo?.mastering && !outputSide.some(s => s.side_data_type === "Mastering display metadata")) outputSide.push(outputFrameScan.staticInfo.mastering);
+        if (outputFrameScan?.staticInfo?.light && !outputSide.some(s => s.side_data_type === "Content light level metadata")) outputSide.push(outputFrameScan.staticInfo.light);
+      }
+      const outputHdr = outputSide.length === (video[0].side_data_list || []).length ? video[0] : {...video[0], side_data_list: outputSide};
+      validateHdr10(expected.sourceHdr, outputHdr);
       if (outputFrameScan.interlaced || outputFrameScan.dovi || outputFrameScan.hdr10plus || outputFrameScan.hdrVivid || outputFrameScan.otherDynamic) throw new Error("HDR10 output contains unexpected dynamic metadata or interlacing");
       const hdrRequirements=hdrFrameMetadataRequirements(expected.sourceHdr,expected.optionalHdrStatic);
       checkHdrFrameStatic(expected.sourceHdr,outputFrameScan,hdrRequirements.requireLight,hdrRequirements.requireMastering);
@@ -921,7 +928,7 @@ one('  const isEncodedByUs = Boolean(encodedByKey && String(formatTags[encodedBy
       if (!effectiveRange) throw new Error("Untagged SDR YUV range could not be inferred safely");
       sdrSource.color_range=effectiveRange;
       log(`[Color] Input transfer, primaries, and matrix are unspecified; using ${effectiveRange==='tv'?'TV limited':'PC full'} range for the untagged SDR YUV encode.`);
-    } else if (preflightDoviRoute === "orphan_dovi_sdr" && isExplicitSdrColorTriplet(mainVideo, infoVideos[0]) && !frameScan.dovi && !frameScan.hdr10plus && !frameScan.hdrVivid && !frameScan.otherDynamic && !frameScan.staticInfo?.conflict && !frameScan.staticInfo?.introSplice && !frameScan.staticInfo?.varyingCll) {
+    } else if (preflightDoviRoute === "orphan_dovi_sdr" && isExplicitSdrColorTriplet(mainVideo, infoVideos[0]) && !frameScan.dovi && !frameScan.hdr10plus && !frameScan.hdrVivid && !frameScan.otherDynamic && !frameScan.staticInfo?.conflict && !frameScan.staticInfo?.introSplice && !frameScan.staticInfo?.outroSplice && !frameScan.staticInfo?.varyingCll) {
       validateEffectiveSdrTransfer(mainVideo, infoVideos[0], frameScan);
       validateSdrFrameSignaling("sdr", frameScan, mainVideo);
       sdrSource = effectiveSdrSource(mainVideo, infoVideos[0], frameScan);
@@ -943,7 +950,7 @@ one('  const isEncodedByUs = Boolean(encodedByKey && String(formatTags[encodedBy
         hdrSource = mainVideo;
         validateHlg(hdrSource,hdrSource);
       } else if (hdrClass === "dovi5_hdr10") {
-        if (frameScan.staticInfo?.introSplice || frameScan.staticInfo?.varyingCll) throw Error("Conflicting or changing static HDR metadata in decoded frames");
+        if (frameScan.staticInfo?.introSplice || frameScan.staticInfo?.outroSplice || frameScan.staticInfo?.varyingCll) throw Error("Conflicting or changing static HDR metadata in decoded frames");
         if (preflightDoviRoute==="dovi5_hdr10" && preflightHdrSource) {
           hdrSource=preflightHdrSource;
           hdrMasterOverride=preflightHdrMasterOverride;
@@ -961,7 +968,7 @@ one('  const isEncodedByUs = Boolean(encodedByKey && String(formatTags[encodedBy
       } else {
         const canUseDolbyLevel6 = hdrClass === "dovi81_hdr10" || hdrClass === "dovi7_hdr10" || hdrClass === "dovi81_hdr10plus_hdr10" || hdrClass === "dovi7_hdr10plus_hdr10";
         const doviProfile=route=>/^dovi(7|81)_hdr10(?:plus_hdr10)?$/.exec(String(route || ''))?.[1] || '';
-        if(doviProfile(preflightDoviRoute) && doviProfile(preflightDoviRoute)===doviProfile(hdrClass) && preflightHdrSource && !frameScan.staticInfo?.introSplice && !frameScan.staticInfo?.varyingCll) {
+        if(doviProfile(preflightDoviRoute) && doviProfile(preflightDoviRoute)===doviProfile(hdrClass) && preflightHdrSource && !frameScan.staticInfo?.introSplice && !frameScan.staticInfo?.outroSplice && !frameScan.staticInfo?.varyingCll) {
           hdrSource=preflightHdrSource;
           hdrLightOverride=preflightHdrLightOverride;
         } else {
@@ -987,7 +994,10 @@ one('  const isEncodedByUs = Boolean(encodedByKey && String(formatTags[encodedBy
             } else if (n.mainLight) {
               parts.push(`CLL ${n.introLight.max_content}/${n.introLight.max_average} -> ${n.mainLight.max_content}/${n.mainLight.max_average}`);
             }
-            if (n.varyingCll && n.mainMaxLuminance === null) {
+            if (n.outroSplice) {
+              const outroDurPart = n.outroSplice.outroDurationSec !== null && n.outroSplice.outroDurationSec !== undefined ? `${n.outroSplice.outroDurationSec.toFixed(3)}s` : `${n.outroSplice.outroFrames} frame(s)`;
+              log(`[HDR metadata] Normalized trailing outro mastering display splice (${outroDurPart} at tail; ${n.outroSplice.totalFrames} total frame(s)) to main feature mastering display.`);
+            } else if (n.varyingCll && n.mainMaxLuminance === null) {
               log(`[HDR metadata] Normalized mid-movie varying content-light metadata to peak ${n.mainLight.max_content}/${n.mainLight.max_average} across ${n.varyingCll.switches} switch(es) (frame-0 ${n.introLight.max_content}/${n.introLight.max_average}; mastering display uniform).`);
             } else {
               const label = (n.mainMaxLuminance !== null && n.mainLight)
@@ -1046,9 +1056,11 @@ one('  const isEncodedByUs = Boolean(encodedByKey && String(formatTags[encodedBy
         } else if (introMasteringNormalized.mainLight) {
           noteParts.push(`CLL ${introMasteringNormalized.introLight.max_content}/${introMasteringNormalized.introLight.max_average} -> ${introMasteringNormalized.mainLight.max_content}/${introMasteringNormalized.mainLight.max_average}`);
         }
-        const spliceNote = (introMasteringNormalized.varyingCll && introMasteringNormalized.mainMaxLuminance === null)
-          ? `varying CLL normalized (${noteParts.join(", ")})`
-          : `intro ${introMasteringNormalized.mainLight && introMasteringNormalized.mainMaxLuminance === null ? "CLL" : "HDR"} splice normalized (${noteParts.join(", ")})`;
+        const spliceNote = introMasteringNormalized.outroSplice
+          ? `outro HDR splice normalized (${introMasteringNormalized.outroSplice.outroDurationSec !== null && introMasteringNormalized.outroSplice.outroDurationSec !== undefined ? `${introMasteringNormalized.outroSplice.outroDurationSec.toFixed(3)}s` : `${introMasteringNormalized.outroSplice.outroFrames}f`})`
+          : (introMasteringNormalized.varyingCll && introMasteringNormalized.mainMaxLuminance === null)
+            ? `varying CLL normalized (${noteParts.join(", ")})`
+            : `intro ${introMasteringNormalized.mainLight && introMasteringNormalized.mainMaxLuminance === null ? "CLL" : "HDR"} splice normalized (${noteParts.join(", ")})`;
         args.variables.user.hdr_conversion = args.variables.user.hdr_conversion
           ? `${args.variables.user.hdr_conversion}; ${spliceNote}`
           : `HDR10 ${spliceNote}`;
@@ -1415,7 +1427,7 @@ one('  if (res.status !== 0 || !fs.existsSync(outputPath)) {', '''  if (res.qual
     if(introMasteringNormalized){
       try { if(fs.existsSync(outputPath))fs.unlinkSync(outputPath); } catch(_) {}
       cleanupChapters();
-      log(`[Size guard] No smaller output at ${qualityLabel} ${attempt.quality}; skipping source-video remux because the leading intro mastering-display splice must not be stream-copied. Original retained.`);
+      log(`[Size guard] No smaller output at ${qualityLabel} ${attempt.quality}; skipping source-video remux because the ${introMasteringNormalized.outroSplice ? "trailing outro" : "leading intro"} mastering-display splice must not be stream-copied. Original retained.`);
       return {outputFileObj:args.inputFileObj,outputNumber:2,variables:args.variables};
     }
     log(`[Size guard] No smaller output at ${qualityLabel} ${attempt.quality}; trying a source-video stream-copy remux with seek healing.`);

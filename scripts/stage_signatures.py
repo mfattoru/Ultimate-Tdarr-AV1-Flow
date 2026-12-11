@@ -59,6 +59,7 @@ SYMBOL_STAGE_MAP: dict[str, dict[str, tuple[str, ...]]] = {
         "estimateVideoFrames": ("precheck_video", "candidate_frames"),
         "getDecodeThreadCount": ("precheck_video", "encode", "candidate_frames"),
         "getFrameScanMode": ("precheck_video", "candidate_frames"),
+        "resolveSourceFrameScanMode": ("precheck_video", "candidate_frames"),
         "shouldPreferRamCache": ("ui_only",),
         "buildSampledReadIntervals": ("precheck_video", "candidate_frames"),
         "buildVideoPacketScanArguments": ("precheck_video", "candidate_frames"),

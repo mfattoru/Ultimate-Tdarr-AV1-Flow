@@ -1883,3 +1883,336 @@ test('V16.21 isKnownVideoCorruptionDiagnostic detects H.264 macroblock decode er
  assert.equal(p.testIsKnownVideoCorruptionDiagnostic('[h264 @ 0x55] error while decoding MB 49 0, bytestream 412181'),true);
  assert.equal(p.testIsKnownVideoCorruptionDiagnostic('Cannot allocate memory'),false);
 });
+
+test('V16.22 resolveSourceFrameScanMode forces full scan for legacy containers and codecs',()=>{
+ assert.equal(typeof p.testResolveSourceFrameScanMode,'function','resolveSourceFrameScanMode hook is missing');
+ assert.equal(p.testResolveSourceFrameScanMode('/media/tv/Show.mkv','matroska,webm',{codec_name:'h264'},'full'),'full');
+ assert.equal(p.testResolveSourceFrameScanMode('/media/tv/Show.avi','avi',{codec_name:'h264'},'sampled'),'full');
+ assert.equal(p.testResolveSourceFrameScanMode('/media/tv/Show.AVI','matroska,webm',{codec_name:'h264'},'sampled'),'full');
+ for(const ext of ['.avi','.asf','.wmv','.flv','.mpg','.mpeg','.m2ts','.ts','.vob','.rm','.rmvb']) {
+  assert.equal(p.testResolveSourceFrameScanMode(`/media/tv/Show${ext}`,'mov,mp4',{codec_name:'h264'},'sampled'),'full',ext);
+ }
+ for(const fmt of ['avi','asf','flv','mpeg','mpegts','mpegvideo','rm','svcd','vob','matroska,avi']) {
+  assert.equal(p.testResolveSourceFrameScanMode('/media/tv/Show.bin',fmt,{codec_name:'h264'},'sampled'),'full',fmt);
+ }
+ for(const codec of ['mpeg4','msmpeg4v1','msmpeg4v2','msmpeg4v3','wmv1','wmv2','wmv3','mpeg1video','mpeg2video']) {
+  assert.equal(p.testResolveSourceFrameScanMode('/media/tv/Show.mkv','matroska,webm',{codec_name:codec},'sampled'),'full',codec);
+ }
+ for(const [file,fmt,codec] of [
+  ['/media/tv/Show.mkv','matroska,webm','h264'],
+  ['/media/tv/Show.mkv','matroska,webm','hevc'],
+  ['/media/tv/Show.mp4','mov,mp4,m4a,3gp,3g2,mj2','av1'],
+  ['/media/tv/Show.webm','matroska,webm','vp9']
+ ]) {
+  assert.equal(p.testResolveSourceFrameScanMode(file,fmt,{codec_name:codec},'sampled'),'sampled',`${file}:${codec}`);
+ }
+});
+
+test('V16.22 inspectVideoFrames falls back from sampled to full scan when packet timeline has missing PTS',async()=>{
+ const os=require('node:os');
+ const tempDir=fs.mkdtempSync(path.join(os.tmpdir(),'v1622-pts-fallback-'));
+ try {
+  const dummy=path.join(tempDir,'legacy.avi');
+  fs.writeFileSync(dummy,'x'.repeat(2048));
+  const invocationsLog=path.join(tempDir,'invocations.log');
+  const scriptPath=path.join(tempDir,'fake-ffprobe.js');
+  // Emit 6 packets (with N/A pts_time on I/P packets like AVI XviD) vs 5 decoded frames
+  const script=`const fs=require('node:fs');
+const args=process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(invocationsLog)},JSON.stringify(args)+'\\n');
+if(args.includes('-show_packets')){
+  process.stdout.write([
+    'pts_time=N/A|dts_time=0.000000|pos=100',
+    'pts_time=N/A|dts_time=0.040000|pos=200',
+    'pts_time=0.080000|dts_time=0.080000|pos=300',
+    'pts_time=0.120000|dts_time=0.120000|pos=400',
+    'pts_time=N/A|dts_time=0.160000|pos=500',
+    'pts_time=0.200000|dts_time=0.200000|pos=600'
+  ].join('\\n')+'\\n');
+} else if(args.includes('-show_frames')){
+  if(args.includes('-read_intervals')) process.exit(2);
+  const lines=[];
+  for(let i=0;i<5;i++){
+    lines.push('frame|best_effort_timestamp_time='+(i*0.04).toFixed(6)+'|pkt_pos='+(100+i*100)+'|interlaced_frame=0|color_range=tv|color_space=bt470bg|color_primaries=bt470bg|color_transfer=bt470bg');
+  }
+  process.stdout.write(lines.join('\\n')+'\\n');
+}`;
+  fs.writeFileSync(scriptPath,`#!${process.execPath}\n${script}`,{mode:0o755});
+
+  const scan=await p.testScanFrames(scriptPath,dummy,0,{
+   scanMode:'sampled',
+   staticMetadata:true,
+   timestamps:true,
+   failFast:true,
+   expectedDuration:1,
+   expectedFrames:5,
+   expectedColor:{color_range:'tv',color_space:'bt470bg',color_primaries:'bt470bg',color_transfer:'bt470bg'}
+  });
+  assert.notEqual(scan.scanMode,'sampled','missing packet PTS must switch scanMode away from sampled');
+  assert.equal(scan.frames,5,'frames count must reflect decoded frames (5) rather than raw packets (6)');
+  assert.deepEqual(scan.timestamps,[0,0.04,0.08,0.12,0.16]);
+  const recorded=fs.readFileSync(invocationsLog,'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(recorded.length,2,'must run packet probe then full frame scan');
+  assert.ok(recorded[0].includes('-show_packets'));
+  assert.ok(recorded[1].includes('-show_frames'));
+  assert.equal(recorded[1].includes('-read_intervals'),false,'fallback frame scan must not use -read_intervals');
+ } finally {
+  fs.rmSync(tempDir,{recursive:true,force:true});
+ }
+});
+
+test('V16.22 validateOutput backfills HDR10 metadata from non-conflicting frame staticInfo when stream header omits it',async()=>{
+ const os=require('node:os');
+ const tempDir=fs.mkdtempSync(path.join(os.tmpdir(),'v1622-hdr10-backfill-'));
+ try {
+  const srcPath=path.join(tempDir,'source.mkv');
+  const outPath=path.join(tempDir,'candidate.mkv');
+  fs.writeFileSync(srcPath,'src');
+  fs.writeFileSync(outPath,'out');
+  const sourceMastering={
+   side_data_type:'Mastering display metadata',
+   red_x:'35400/50000',red_y:'14600/50000',
+   green_x:'8500/50000',green_y:'39850/50000',
+   blue_x:'6550/50000',blue_y:'2300/50000',
+   white_point_x:'15635/50000',white_point_y:'16450/50000',
+   min_luminance:'50/10000',max_luminance:'40000000/10000'
+  };
+  const sourceLight={side_data_type:'Content light level metadata',max_content:820,max_average:807};
+  const sourceHdr={
+   codec_name:'hevc',codec_type:'video',index:0,width:3840,height:2160,
+   sample_aspect_ratio:'1:1',field_order:'progressive',
+   color_primaries:'bt2020',color_transfer:'smpte2084',color_space:'bt2020nc',color_range:'tv',
+   side_data_list:[sourceMastering,sourceLight]
+  };
+  const frameMastering={
+   side_data_type:'Mastering display metadata',
+   red_x:'46399/65536',red_y:'19137/65536',
+   green_x:'11141/65536',green_y:'52232/65536',
+   blue_x:'8585/65536',blue_y:'3015/65536',
+   white_point_x:'20493/65536',white_point_y:'21561/65536',
+   min_luminance:'82/16384',max_luminance:'1024000/256'
+  };
+  const frameLight={side_data_type:'Content light level metadata',max_content:820,max_average:807};
+  const statePath=path.join(tempDir,'state.json');
+  const fakeFfprobe=path.join(tempDir,'fake-ffprobe.js');
+  const fakeFfmpeg=path.join(tempDir,'fake-ffmpeg.js');
+  const ffprobeScript=`const fs=require('node:fs');
+const args=process.argv.slice(2);
+const file=args[args.length-1];
+const state=JSON.parse(fs.readFileSync(${JSON.stringify(statePath)},'utf8'));
+if(args.includes('-show_format')&&args.includes('-show_streams')){
+  if(file===state.srcPath){
+    process.stdout.write(JSON.stringify({format:{duration:'1.0'},streams:[state.sourceStream]}));
+  } else {
+    process.stdout.write(JSON.stringify({format:{duration:'1.0',tags:{encoded_by:'ArcAV1_SVTAV1_HDRFallback_V15'}},streams:[state.candidateStream]}));
+  }
+} else if(args.includes('-show_packets')){
+  process.stdout.write([
+    'pts_time=0.000000|dts_time=0.000000|duration_time=0.041708|pos=100',
+    'pts_time=0.041708|dts_time=0.041708|duration_time=0.041708|pos=200'
+  ].join('\\n')+'\\n');
+} else if(args.includes('-show_frames')){
+  if(state.frameLines){
+    process.stdout.write(state.frameLines.join('\\n')+'\\n');
+  }
+}`;
+  const ffmpegScript=`process.stdout.write('frame=2\\nprogress=end\\n');`;
+  fs.writeFileSync(fakeFfprobe,`#!${process.execPath}\n${ffprobeScript}`,{mode:0o755});
+  fs.writeFileSync(fakeFfmpeg,`#!${process.execPath}\n${ffmpegScript}`,{mode:0o755});
+
+  const makeFrameLine=(mastering,light,pts='0.000000',extra='')=>{
+   const parts=['frame',`best_effort_timestamp_time=${pts}`,'pkt_pos=100','interlaced_frame=0','color_range=tv','color_space=bt2020nc','color_primaries=bt2020','color_transfer=smpte2084'];
+   if(mastering){
+    parts.push('side_datum/mastering_display_metadata:side_data_type=Mastering display metadata');
+    for(const k of ['red_x','red_y','green_x','green_y','blue_x','blue_y','white_point_x','white_point_y','min_luminance','max_luminance']) {
+     parts.push(`side_datum/mastering_display_metadata:${k}=${mastering[k]}`);
+    }
+   }
+   if(light){
+    parts.push('side_datum/content_light_level_metadata:side_data_type=Content light level metadata');
+    parts.push(`side_datum/content_light_level_metadata:max_content=${light.max_content}`);
+    parts.push(`side_datum/content_light_level_metadata:max_average=${light.max_average}`);
+   }
+   if(extra) parts.push(extra);
+   return parts.join('|');
+  };
+
+  const baseCandidate={
+   codec_name:'av1',codec_type:'video',index:0,width:3840,height:2160,
+   sample_aspect_ratio:'1:1',field_order:'progressive',
+   color_primaries:'bt2020',color_transfer:'smpte2084',color_space:'bt2020nc',color_range:'tv',
+   side_data_list:[]
+  };
+  const sourceFrameScan={frames:2,timestamps:[0,0.041708],interlaced:0,dovi:0,hdr10plus:0,hdrVivid:0,otherDynamic:0,colorInfo:{conflict:false},staticInfo:{mastering:sourceMastering,light:sourceLight,conflict:false}};
+  const expectedBase={
+   codec:'av1',audio:0,subtitle:0,sourceVideoIndex:0,audioIndices:[],subtitleIndices:[],
+   ffmpegBin:fakeFfmpeg,scanMode:'full',hdr10:true,sourceHdr:sourceHdr,sourceFrameScan
+  };
+
+  // Pass case: candidate MKV stream header omits HDR10 side_data_list, but decoded AV1 OBU frames have matching HDR10 metadata
+  fs.writeFileSync(statePath,JSON.stringify({srcPath,sourceStream:sourceHdr,candidateStream:baseCandidate,frameLines:[makeFrameLine(frameMastering,frameLight,'0.000000'),makeFrameLine(frameMastering,frameLight,'0.041708')]}));
+  await assert.doesNotReject(()=>p.testValidate(fakeFfprobe,srcPath,outPath,expectedBase));
+
+  // Reject case 1: both stream header and decoded frame staticInfo omit Mastering display metadata
+  fs.writeFileSync(statePath,JSON.stringify({srcPath,sourceStream:sourceHdr,candidateStream:baseCandidate,frameLines:[makeFrameLine(null,frameLight,'0.000000'),makeFrameLine(null,frameLight,'0.041708')]}));
+  await assert.rejects(()=>p.testValidate(fakeFfprobe,srcPath,outPath,expectedBase),/HDR10 metadata missing: Mastering display metadata/);
+
+  // Reject case 2: conflicting staticInfo in decoded frames must NOT backfill stream metadata
+  const conflictingFrame2=makeFrameLine({...frameMastering,max_luminance:'1000/1'},frameLight,'0.041708');
+  fs.writeFileSync(statePath,JSON.stringify({srcPath,sourceStream:sourceHdr,candidateStream:baseCandidate,frameLines:[makeFrameLine(frameMastering,frameLight,'0.000000'),conflictingFrame2]}));
+  await assert.rejects(()=>p.testValidate(fakeFfprobe,srcPath,outPath,expectedBase),/HDR10 metadata missing|Conflicting or changing static HDR metadata/);
+
+  // Reject case 3: stream header already has wrong/clamped Mastering display metadata — must NOT be overwritten by frame staticInfo
+  const wrongStreamMastering={...frameMastering,green_y:'10000/65536'};
+  fs.writeFileSync(statePath,JSON.stringify({srcPath,sourceStream:sourceHdr,candidateStream:{...baseCandidate,side_data_list:[wrongStreamMastering,frameLight]},frameLines:[makeFrameLine(frameMastering,frameLight,'0.000000'),makeFrameLine(frameMastering,frameLight,'0.041708')]}));
+  await assert.rejects(()=>p.testValidate(fakeFfprobe,srcPath,outPath,expectedBase),/HDR10 metadata changed: Mastering display metadata/);
+ } finally {
+  fs.rmSync(tempDir,{recursive:true,force:true});
+ }
+});
+
+test('V16.23 bounded trailing outro-card mastering-display normalization allows tail switch and rejects mid-movie or oversized switches',async()=>{
+ const os=require('node:os');
+ const tempDir=fs.mkdtempSync(path.join(os.tmpdir(),'v1623-outro-splice-'));
+ try {
+  const dummy=path.join(tempDir,'dora.mkv');
+  fs.writeFileSync(dummy,'x'.repeat(2048));
+  const p3Mastering={
+   side_data_type:'Mastering display metadata',
+   red_x:'34000/50000',red_y:'16000/50000',
+   green_x:'13250/50000',green_y:'34500/50000',
+   blue_x:'7500/50000',blue_y:'3000/50000',
+   white_point_x:'15635/50000',white_point_y:'16450/50000',
+   min_luminance:'1/10000',max_luminance:'10000000/10000'
+  };
+  const bt2020Mastering={
+   side_data_type:'Mastering display metadata',
+   red_x:'35400/50000',red_y:'14600/50000',
+   green_x:'8500/50000',green_y:'39850/50000',
+   blue_x:'6550/50000',blue_y:'2300/50000',
+   white_point_x:'15635/50000',white_point_y:'16450/50000',
+   min_luminance:'1/10000',max_luminance:'10000000/10000'
+  };
+  const makeFrameLine=(mastering,pts)=>{
+   const parts=['frame',`best_effort_timestamp_time=${pts.toFixed(6)}`,'pkt_pos=100','interlaced_frame=0','color_range=tv','color_space=bt2020nc','color_primaries=bt2020','color_transfer=smpte2084'];
+   parts.push('side_datum/mastering_display_metadata:side_data_type=Mastering display metadata');
+   for(const k of ['red_x','red_y','green_x','green_y','blue_x','blue_y','white_point_x','white_point_y','min_luminance','max_luminance']) {
+    parts.push(`side_datum/mastering_display_metadata:${k}=${mastering[k]}`);
+   }
+   parts.push('side_datum/content_light_level_metadata:side_data_type=Content light level metadata','side_datum/content_light_level_metadata:max_content=0','side_datum/content_light_level_metadata:max_average=0');
+   return parts.join('|');
+  };
+
+  const statePath=path.join(tempDir,'state.json');
+  const invocationsLog=path.join(tempDir,'invocations.log');
+  const scriptPath=path.join(tempDir,'fake-ffprobe.js');
+  const script=`const fs=require('node:fs');
+const args=process.argv.slice(2);
+const state=JSON.parse(fs.readFileSync(${JSON.stringify(statePath)},'utf8'));
+fs.appendFileSync(${JSON.stringify(invocationsLog)},JSON.stringify(args)+'\\n');
+if(args.includes('-show_packets')){
+  process.stdout.write(state.packets.join('\\n')+'\\n');
+} else if(args.includes('-show_frames')){
+  const riIdx=args.indexOf('-read_intervals');
+  const ri=riIdx>=0?args[riIdx+1]:'full';
+  const out=state.framesByInterval[ri] || [];
+  process.stdout.write(out.join('\\n')+'\\n');
+}`;
+  fs.writeFileSync(scriptPath,`#!${process.execPath}\n${script}`,{mode:0o755});
+
+  const expectedColor={color_range:'tv',color_space:'bt2020nc',color_primaries:'bt2020',color_transfer:'smpte2084'};
+
+  // 1. Pass case (full mode): 996 frames P3 + 4 trailing frames BT.2020 over 6000s (last ~19s)
+  const fullPassFrames=[];
+  for(let i=0;i<996;i++) fullPassFrames.push(makeFrameLine(p3Mastering,i*6));
+  for(let i=0;i<4;i++) fullPassFrames.push(makeFrameLine(bt2020Mastering,5981+i*5));
+  fs.writeFileSync(statePath,JSON.stringify({packets:[],framesByInterval:{full:fullPassFrames}}));
+  const fullScan=await p.testScanFrames(scriptPath,dummy,0,{
+   scanMode:'full',staticMetadata:true,timestamps:true,failFast:true,
+   allowIntroMasteringSplice:true,expectedDuration:6000,expectedFrames:1000,expectedColor
+  });
+  assert.equal(fullScan.staticInfo.conflict,false);
+  assert.equal(fullScan.staticInfo.mastering.red_x,'34000/50000','main mastering display must remain Display P3');
+  assert.ok(fullScan.staticInfo.outroSplice,'outroSplice must be recorded');
+  assert.equal(fullScan.staticInfo.outroSplice.outroFrames,4);
+  assert.equal(fullScan.staticInfo.outroSplice.outroMastering.red_x,'35400/50000');
+
+  const normFull=p.testNormalizeIntroMasteringSplice({...expectedColor,side_data_list:[p3Mastering]},fullScan);
+  assert.equal(normFull.masteringDisplayArg,'G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)');
+  assert.equal(normFull.metadata.side_data_list.find(x=>x.side_data_type==='Mastering display metadata').red_x,'34000/50000');
+  assert.ok(normFull.normalized.outroSplice);
+  assert.equal(normFull.normalized.outroSplice.outroFrames,4);
+
+  // 2. Pass case (sampled mode): 6164s movie, tail at 6161s switches to BT.2020, boundary check at 6134%+#3 confirms P3
+  const packets=[];
+  for(let i=0;i<100;i++) packets.push(`pts_time=${(i*61.64).toFixed(6)}|dts_time=${(i*61.64).toFixed(6)}|pos=${100+i*32}`);
+  const sampledRi='0%+2,1541%+2,3082%+2,4623%+2,6161%+3';
+  const sampledFrames=[
+   makeFrameLine(p3Mastering,0),makeFrameLine(p3Mastering,1541),
+   makeFrameLine(p3Mastering,3082),makeFrameLine(p3Mastering,4623),
+   makeFrameLine(bt2020Mastering,6161),makeFrameLine(bt2020Mastering,6162)
+  ];
+  fs.writeFileSync(invocationsLog,'');
+  fs.writeFileSync(statePath,JSON.stringify({
+   packets,
+   framesByInterval:{
+    [sampledRi]:sampledFrames,
+    '6134%+#3':[makeFrameLine(p3Mastering,6134),makeFrameLine(p3Mastering,6134.042)]
+   }
+  }));
+  const sampledScan=await p.testScanFrames(scriptPath,dummy,0,{
+   scanMode:'sampled',staticMetadata:true,timestamps:true,failFast:true,
+   allowIntroMasteringSplice:true,expectedDuration:6164,expectedFrames:100,expectedColor
+  });
+  assert.equal(sampledScan.staticInfo.conflict,false);
+  assert.equal(sampledScan.staticInfo.mastering.red_x,'34000/50000');
+  assert.equal(sampledScan.staticInfo.outroSplice.verifiedBoundaryTs,6134);
+  const invocations=fs.readFileSync(invocationsLog,'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(invocations.length,3,'sampled outro verification must run packet scan, sampled scan, and boundary check');
+  assert.equal(invocations[2][invocations[2].indexOf('-read_intervals')+1],'6134%+#3');
+  const normSampled=p.testNormalizeIntroMasteringSplice({...expectedColor,side_data_list:[bt2020Mastering]},sampledScan);
+  assert.equal(normSampled.masteringDisplayArg,'G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)');
+  assert.equal(normSampled.metadata.side_data_list.find(x=>x.side_data_type==='Mastering display metadata').red_x,'34000/50000');
+  assert.equal(normSampled.normalized.outroSplice.verifiedBoundaryTs,6134);
+
+  // 3. Reject case 1 (sampled mode): mid-movie switch (boundary at 6134s is already BT.2020)
+  fs.writeFileSync(statePath,JSON.stringify({
+   packets,
+   framesByInterval:{
+    [sampledRi]:sampledFrames,
+    '6134%+#3':[makeFrameLine(bt2020Mastering,6134),makeFrameLine(bt2020Mastering,6134.042)]
+   }
+  }));
+  await assert.rejects(()=>p.testScanFrames(scriptPath,dummy,0,{
+   scanMode:'sampled',staticMetadata:true,timestamps:true,failFast:true,
+   allowIntroMasteringSplice:true,expectedDuration:6164,expectedFrames:100,expectedColor
+  }),/Conflicting or changing static HDR metadata/);
+
+  // 4. Reject case 2 (full mode): switch reverts back to main Display P3 in the tail
+  const revertFrames=[...fullPassFrames,makeFrameLine(p3Mastering,5999)];
+  fs.writeFileSync(statePath,JSON.stringify({packets:[],framesByInterval:{full:revertFrames}}));
+  await assert.rejects(()=>p.testScanFrames(scriptPath,dummy,0,{
+   scanMode:'full',staticMetadata:true,timestamps:true,failFast:true,
+   allowIntroMasteringSplice:true,expectedDuration:6000,expectedFrames:1001,expectedColor
+  }),/Conflicting or changing static HDR metadata/);
+
+  // 5. Reject case 3 (full mode): outro exceeds 0.5% / 30s bound (10 frames out of 1000 = 1.0%)
+  const oversizedOutro=[];
+  for(let i=0;i<990;i++) oversizedOutro.push(makeFrameLine(p3Mastering,i*6));
+  for(let i=0;i<10;i++) oversizedOutro.push(makeFrameLine(bt2020Mastering,5940+i*6));
+  fs.writeFileSync(statePath,JSON.stringify({packets:[],framesByInterval:{full:oversizedOutro}}));
+  await assert.rejects(()=>p.testScanFrames(scriptPath,dummy,0,{
+   scanMode:'full',staticMetadata:true,timestamps:true,failFast:true,
+   allowIntroMasteringSplice:true,expectedDuration:6000,expectedFrames:1000,expectedColor
+  }),/Conflicting or changing static HDR metadata/);
+
+  // 6. Reject case 4: isSdrWithOrphanStaticHdr must return false when outroSplice is present
+  assert.equal(p.testIsSdrWithOrphanStaticHdr(
+   {color_primaries:'bt709',color_transfer:'bt709',color_space:'bt709',side_data_list:[p3Mastering]},
+   {colour_primaries:'BT.709',transfer_characteristics:'BT.709',matrix_coefficients:'BT.709'},
+   {frames:1000,dovi:0,hdr10plus:0,hdrVivid:0,otherDynamic:0,staticInfo:{mastering:p3Mastering,light:null,conflict:false,outroSplice:fullScan.staticInfo.outroSplice}}
+  ),false);
+ } finally {
+  fs.rmSync(tempDir,{recursive:true,force:true});
+ }
+});

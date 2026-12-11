@@ -291,7 +291,7 @@ const isExplicitSdrColorTriplet = (video, info) => {
 };
 const isSdrWithOrphanStaticHdr = (video, info, scan) => {
   if (!isExplicitSdrColorTriplet(video, info)) return false;
-  if (!scan || scan.dovi || scan.hdr10plus || scan.hdrVivid || scan.otherDynamic || !scan.staticInfo || scan.staticInfo.conflict || scan.staticInfo.introSplice || scan.staticInfo.varyingCll) return false;
+  if (!scan || scan.dovi || scan.hdr10plus || scan.hdrVivid || scan.otherDynamic || !scan.staticInfo || scan.staticInfo.conflict || scan.staticInfo.introSplice || scan.staticInfo.outroSplice || scan.staticInfo.varyingCll) return false;
   const side=video?.side_data_list || [];
   if (side.some(s => isDynamicHdrSignal(s.side_data_type) || /dovi configuration/i.test(String(s.side_data_type || '')))) return false;
   const hasStreamStatic=side.some(s => /mastering display metadata|content light level metadata/i.test(String(s.side_data_type || '')));
@@ -505,6 +505,17 @@ const getFrameScanMode = () => {
   if(mode!=='full'&&mode!=='sampled') throw Error('TDARR_FRAME_SCAN_MODE must be "full" or "sampled"');
   return mode;
 };
+const resolveSourceFrameScanMode = (file, formatName, videoStream, configuredMode = getFrameScanMode()) => {
+  if (configuredMode === 'full') return 'full';
+  const pathText = String(file || '').trim();
+  const formatText = String(formatName || '').trim();
+  const codec = String(videoStream?.codec_name || '').trim().toLowerCase();
+  const legacyExt = /\.(?:avi|asf|wmv|flv|mpg|mpeg|m2ts|ts|vob|rm|rmvb)$/i.test(pathText);
+  const legacyFormat = /(?:^|,)(?:avi|asf|flv|mpeg|mpegts|mpegvideo|rm|svcd|vob)(?:$|,)/i.test(formatText);
+  const legacyCodec = ['mpeg4', 'msmpeg4v1', 'msmpeg4v2', 'msmpeg4v3', 'wmv1', 'wmv2', 'wmv3', 'mpeg1video', 'mpeg2video'].includes(codec);
+  if (legacyExt || legacyFormat || legacyCodec) return 'full';
+  return configuredMode;
+};
 const shouldPreferRamCache = () => {
   const raw=process.env.TDARR_PREFER_RAM_CACHE;
   if(raw===undefined)return false;
@@ -621,7 +632,7 @@ const inspectVideoPackets = async (ffprobe, file, index, options={}) => {
   return {frames,timestamps:timestamps||undefined,duration:hasTimestamp?maxTimestamp:0};
 };
 const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
-  const scanMode=options.scanMode ?? getFrameScanMode();
+  let scanMode=options.scanMode ?? getFrameScanMode();
   if(scanMode!=='full'&&scanMode!=='sampled') throw Error('TDARR_FRAME_SCAN_MODE must be "full" or "sampled"');
   const scan={frames:0,interlaced:0,dovi:0,hdr10plus:0,hdrVivid:0,otherDynamic:0};
   if (options.staticMetadata) {
@@ -646,6 +657,11 @@ const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
         onProgress(frames,total,false,fps,scaledRatio);
       } : undefined
     });
+    if (options.timestamps && (!Array.isArray(packetScan.timestamps) || packetScan.timestamps.some(t => !Number.isFinite(t)))) {
+      scanMode='full';
+      packetScan=null;
+      scan.timestamps=[];
+    }
   }
   let fileBytes=0,lastPacketPosition=0,hasPacketPosition=false,lastTimestamp=0;
   try { fileBytes=require('fs').statSync(file).size; } catch (_) {}
@@ -685,6 +701,9 @@ const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
   };
   update(false);
   const effectiveDuration=Number.isFinite(expectedDuration)&&expectedDuration>0?expectedDuration:(packetScan?.duration || 0);
+  if (scan.staticInfo && options.allowIntroMasteringSplice && Number.isFinite(effectiveDuration) && effectiveDuration>0) {
+    scan.staticInfo.expectedDuration=effectiveDuration;
+  }
   const readIntervals=scanMode==='sampled'?buildSampledReadIntervals(effectiveDuration):null;
   const argv=buildFrameScanArguments(file,index,options.threads ?? getDecodeThreadCount(),readIntervals);
   let scannerDiagnostics='';
@@ -733,8 +752,48 @@ const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
       splice.postSpliceFrames=totalPostSplice;
     }
   }
+  if (scan.staticInfo?.outroSplice && !scan.staticInfo.conflict) {
+    const outro=scan.staticInfo.outroSplice;
+    const totalDuration=Math.max(effectiveDuration || 0, Number.isFinite(lastTimestamp) ? lastTimestamp : 0);
+    const maxOutroSec=totalDuration>=60 ? Math.min(30.0,totalDuration*0.005) : 5.0;
+    if (scanMode==='sampled') {
+      const boundaryTs=Math.max(0,Math.floor(totalDuration-maxOutroSec));
+      if (!(totalDuration>=60 && boundaryTs>0 && outro.outroStartTs!==null && outro.outroStartTs>=boundaryTs && scan.staticInfo.mastering)) {
+        scan.staticInfo.conflict=true;
+      } else {
+        const boundaryScan={frames:0,interlaced:0,dovi:0,hdr10plus:0,hdrVivid:0,otherDynamic:0,staticInfo:{mastering:null,light:null,conflict:false}};
+        const boundaryArgs=buildFrameScanArguments(file,index,options.threads ?? getDecodeThreadCount(),`${boundaryTs}%+#3`);
+        await runTimelineProcess(ffprobe,boundaryArgs,line=>{
+          recordHdrFrame(line,boundaryScan);
+        });
+        if (!(boundaryScan.frames>=1 && !boundaryScan.staticInfo.conflict && boundaryScan.staticInfo.mastering && sameHdrSideData(boundaryScan.staticInfo.mastering,scan.staticInfo.mastering,hdrMasterFields))) {
+          scan.staticInfo.conflict=true;
+        } else {
+          outro.verifiedBoundaryTs=boundaryTs;
+          outro.outroDurationSec=Number(Math.max(0,totalDuration-outro.outroStartTs).toFixed(3));
+          outro.totalDurationSec=Number(totalDuration.toFixed(3));
+          outro.totalFrames=packetScan.frames;
+        }
+      }
+    } else {
+      const totalFrames=scan.frames;
+      const outroDurationSec=outro.outroStartTs!==null && totalDuration>0 ? Math.max(0,totalDuration-outro.outroStartTs) : null;
+      const ratioOk=totalFrames>=1000 ? (outro.outroFrames/totalFrames)<=0.005 : outro.mainFramesBeforeOutro>=outro.outroFrames*3;
+      const durOk=outroDurationSec===null || (outroDurationSec>=0 && outroDurationSec<=maxOutroSec+0.5);
+      const framesOk=outro.outroFrames>=1 && outro.outroFrames<=900 && outro.mainFramesBeforeOutro>=outro.outroFrames*3 && ratioOk && durOk;
+      if (!framesOk) {
+        scan.staticInfo.conflict=true;
+      } else {
+        outro.outroDurationSec=outroDurationSec!==null ? Number(outroDurationSec.toFixed(3)) : null;
+        outro.totalDurationSec=totalDuration>0 ? Number(totalDuration.toFixed(3)) : null;
+        outro.totalFrames=totalFrames;
+      }
+    }
+    if (scan.staticInfo.conflict && options.failFast) throw Error('Conflicting or changing static HDR metadata in decoded frames');
+  }
   if (scan.staticInfo) {
     delete scan.staticInfo.allowIntroSplice;
+    delete scan.staticInfo.expectedDuration;
     delete scan.staticInfo.firstFrameTs;
     delete scan.staticInfo.masteringFrames;
     delete scan.staticInfo.lightFrames;
@@ -1040,7 +1099,12 @@ const seedHdrMetadataFromMediaInfo = (video,info,staticInfo=null) => {
           (sameHdrSideData(existing,splice.introMastering,hdrMasterFields) && sameHdrSideData(candidateMastering,staticInfo.mastering,hdrMasterFields))
           || (sameHdrSideData(existing,staticInfo.mastering,hdrMasterFields) && sameHdrSideData(candidateMastering,splice.introMastering,hdrMasterFields))
         );
-        if(!spliceMatch)throw Error('MediaInfo and FFprobe HDR mastering metadata conflict');
+        const outro=staticInfo?.outroSplice && !staticInfo.conflict ? staticInfo.outroSplice : null;
+        const outroMatch=outro && staticInfo.mastering && (
+          (sameHdrSideData(existing,outro.outroMastering,hdrMasterFields) && sameHdrSideData(candidateMastering,staticInfo.mastering,hdrMasterFields))
+          || (sameHdrSideData(existing,staticInfo.mastering,hdrMasterFields) && sameHdrSideData(candidateMastering,outro.outroMastering,hdrMasterFields))
+        );
+        if(!spliceMatch && !outroMatch)throw Error('MediaInfo and FFprobe HDR mastering metadata conflict');
       }
     }else{side.push(candidateMastering);added.push('mastering');}
   }
@@ -1177,6 +1241,13 @@ const collectHdrFrameStatic = (line, info, frameIndex=0, timestamp=NaN) => {
     const cMax=Number(val?.max_content), cAvg=Number(val?.max_average);
     return Number.isInteger(cMax) && Number.isInteger(cAvg) && cMax>=1 && cMax<=65535 && cAvg>=1 && cAvg<=cMax;
   };
+  const isValidMasteringDisplay=val=>{
+    if(!val)return false;
+    const chromFields=['red_x','red_y','green_x','green_y','blue_x','blue_y','white_point_x','white_point_y'];
+    for(const f of chromFields){const v=rationalValue(val[f]);if(!Number.isFinite(v)||v<0||v>1)return false;}
+    const minL=rationalValue(val.min_luminance), maxL=rationalValue(val.max_luminance);
+    return Number.isFinite(minL) && Number.isFinite(maxL) && minL>=0 && maxL>0 && minL<=maxL;
+  };
   const masterChanged=Boolean(masterValue && info.mastering && !sameHdrSideData(info.mastering,masterValue,hdrMasterFields));
   const lightChanged=Boolean(lightValue && info.light && !sameHdrSideData(info.light,lightValue,['max_content','max_average']));
 
@@ -1193,6 +1264,20 @@ const collectHdrFrameStatic = (line, info, frameIndex=0, timestamp=NaN) => {
       info.light=info.light ? maxLightPair(info.light,lightValue) : lightValue;
     }
     if (info.introSplice) info.introSplice.mainFrames=(info.introSplice.mainFrames || 0)+1;
+    return;
+  }
+
+  if (info.allowIntroSplice && info.outroSplice) {
+    if (lightChanged) { info.conflict=true; return; }
+    if (masterValue) {
+      if (sameHdrSideData(info.outroSplice.outroMastering,masterValue,hdrMasterFields)) {
+        info.outroSplice.outroFrames=(info.outroSplice.outroFrames || 0)+1;
+      } else {
+        info.conflict=true;
+        return;
+      }
+    }
+    if (lightValue && !info.light) { info.light=lightValue; info.lastLight=lightValue; }
     return;
   }
 
@@ -1233,6 +1318,23 @@ const collectHdrFrameStatic = (line, info, frameIndex=0, timestamp=NaN) => {
   const introDurationSec=Number.isFinite(timestamp) && Number.isFinite(info.firstFrameTs) ? timestamp-info.firstFrameTs : NaN;
   const windowOk=introFrames>=1 && introFrames<=300
     && (Number.isFinite(introDurationSec) ? (introDurationSec>=0 && introDurationSec<=5.0) : introFrames<=150);
+  if (!windowOk && masterChanged && !lightChanged && isValidMasteringDisplay(masterValue) && (info.masteringFrames || 0)>=2 && frameIndex>=4) {
+    let tailOk=true;
+    if (Number.isFinite(info.expectedDuration) && info.expectedDuration>0 && Number.isFinite(timestamp)) {
+      const maxOutroSec=info.expectedDuration>=60 ? Math.min(30.0,info.expectedDuration*0.005) : 5.0;
+      const remainingSec=info.expectedDuration-timestamp;
+      tailOk=timestamp>0 && remainingSec>=-1.0 && remainingSec<=maxOutroSec+1.0;
+    }
+    if (tailOk) {
+      info.outroSplice={
+        outroMastering:masterValue,
+        outroStartTs:Number.isFinite(timestamp)?Number(timestamp.toFixed(3)):null,
+        outroFrames:1,
+        mainFramesBeforeOutro:frameIndex-1
+      };
+      return;
+    }
+  }
   let masterOk=true;
   if (masterChanged) {
     const chromFields=['red_x','red_y','green_x','green_y','blue_x','blue_y','white_point_x','white_point_y'];
@@ -1270,12 +1372,13 @@ const collectHdrFrameStatic = (line, info, frameIndex=0, timestamp=NaN) => {
   if (lightChanged) { info.light=lightValue; info.lastLight=lightValue; }
   else if (lightValue && !info.light) { info.light=lightValue; info.lastLight=lightValue; }
 };
-/** Normalize a verified leading intro mastering-display/CLL splice or mid-movie varying CLL to uniform feature/peak values. */
+/** Normalize a verified leading intro mastering-display/CLL splice, trailing outro mastering-display splice, or mid-movie varying CLL to uniform feature/peak values. */
 const normalizeIntroMasteringSplice = (source, scan) => {
   const staticInfo=scan?.staticInfo;
   const splice=staticInfo?.introSplice;
+  const outroSplice=staticInfo?.outroSplice;
   const varyingCll=staticInfo?.varyingCll;
-  if (!splice && !varyingCll) return {metadata:source,masteringDisplayArg:null,contentLightArg:null,normalized:null};
+  if (!splice && !outroSplice && !varyingCll) return {metadata:source,masteringDisplayArg:null,contentLightArg:null,normalized:null};
   const mainMastering=staticInfo?.mastering, mainLightSide=staticInfo?.light;
   const totalFrames=Number(scan?.frames || 0);
   const postSpliceFrames=splice
@@ -1293,10 +1396,72 @@ const normalizeIntroMasteringSplice = (source, scan) => {
       throw Error('Conflicting or changing static HDR metadata in decoded frames');
     }
   }
+  let outroSpliceNorm=null;
   const side=[...(source?.side_data_list || [])];
   let masteringDisplayArg=null, contentLightArg=null;
   let introMinLuminance=null, mainMinLuminance=null, introMaxLuminance=null, mainMaxLuminance=null;
   let introLight=null, mainLight=null, varyingCllNorm=null;
+
+  if (outroSplice) {
+    const chromFields=['red_x','red_y','green_x','green_y','blue_x','blue_y','white_point_x','white_point_y'];
+    const validateMastering=m=>{
+      if (!m) throw Error('Conflicting or changing static HDR metadata in decoded frames');
+      const coords=chromFields.map(f=>{
+        const v=rationalValue(m[f]);
+        if (!Number.isFinite(v) || v<0 || v>1) throw Error('HDR mastering display chromaticities are invalid');
+        return Math.round(v*50000);
+      });
+      const minL=rationalValue(m.min_luminance), maxL=rationalValue(m.max_luminance);
+      if (!Number.isFinite(minL) || !Number.isFinite(maxL) || minL<0 || maxL<=0 || minL>maxL) {
+        throw Error('HDR mastering display luminance bounds are invalid');
+      }
+      return {coords,minL,maxL};
+    };
+    const isVerifiedSampledOutro=outroSplice.verifiedBoundaryTs!==undefined;
+    if (!outroSplice.outroMastering || !mainMastering || !(outroSplice.outroFrames>=1)) {
+      throw Error('Conflicting or changing static HDR metadata in decoded frames');
+    }
+    if (!isVerifiedSampledOutro) {
+      const ratioOk=totalFrames>=1000 ? (outroSplice.outroFrames/totalFrames)<=0.005 : true;
+      if (!(outroSplice.outroFrames<=900 && outroSplice.mainFramesBeforeOutro>=outroSplice.outroFrames*3 && ratioOk)) {
+        throw Error('Conflicting or changing static HDR metadata in decoded frames');
+      }
+    }
+    if (outroSplice.outroDurationSec!==null && outroSplice.outroDurationSec!==undefined) {
+      const totalDur=Number(outroSplice.totalDurationSec);
+      const durRatioOk=Number.isFinite(totalDur) && totalDur>=60 ? (outroSplice.outroDurationSec/totalDur)<=0.005 : true;
+      if (!(outroSplice.outroDurationSec>=0 && outroSplice.outroDurationSec<=30.0 && durRatioOk)) {
+        throw Error('Conflicting or changing static HDR metadata in decoded frames');
+      }
+    }
+    const mainParsed=validateMastering(mainMastering);
+    validateMastering(outroSplice.outroMastering);
+    const primaries={
+      r:[mainParsed.coords[0],mainParsed.coords[1]],
+      g:[mainParsed.coords[2],mainParsed.coords[3]],
+      b:[mainParsed.coords[4],mainParsed.coords[5]],
+      wp:[mainParsed.coords[6],mainParsed.coords[7]]
+    };
+    masteringDisplayArg=formatMasteringDisplayArg(primaries,mainParsed.minL,mainParsed.maxL);
+    const mdIdx=side.findIndex(x=>x.side_data_type==='Mastering display metadata');
+    if (mdIdx>=0) {
+      const existing=side[mdIdx];
+      if (!sameHdrSideData(existing,outroSplice.outroMastering,hdrMasterFields)
+          && !sameHdrSideData(existing,mainMastering,hdrMasterFields)) {
+        throw Error('HDR mastering metadata conflicts with decoded frames');
+      }
+      side[mdIdx]={...mainMastering};
+    } else {
+      side.push({...mainMastering});
+    }
+    outroSpliceNorm={
+      outroFrames:outroSplice.outroFrames,
+      outroDurationSec:outroSplice.outroDurationSec ?? null,
+      mainFramesBeforeOutro:outroSplice.mainFramesBeforeOutro,
+      totalFrames:outroSplice.totalFrames ?? totalFrames,
+      verifiedBoundaryTs:outroSplice.verifiedBoundaryTs
+    };
+  }
 
   if (splice?.introMastering) {
     const chromFields=['red_x','red_y','green_x','green_y','blue_x','blue_y','white_point_x','white_point_y'];
@@ -1379,7 +1544,8 @@ const normalizeIntroMasteringSplice = (source, scan) => {
       mainMaxLuminance,
       introLight,
       mainLight,
-      varyingCll:varyingCllNorm
+      varyingCll:varyingCllNorm,
+      outroSplice:outroSpliceNorm
     }
   };
 };

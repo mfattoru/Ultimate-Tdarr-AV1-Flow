@@ -27,6 +27,7 @@ const engineExports = {
   testDecodeThreads: 'getDecodeThreadCount',
   testFrameScanArgs: 'buildFrameScanArguments',
   testFrameScanMode: 'getFrameScanMode',
+  testResolveSourceFrameScanMode: 'resolveSourceFrameScanMode',
   testPreferRamCache: 'shouldPreferRamCache',
   testSampledReadIntervals: 'buildSampledReadIntervals',
   testVideoPacketScanArgs: 'buildVideoPacketScanArguments',
