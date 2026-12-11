@@ -63,9 +63,13 @@ function candidateFramesPathFor(entry) {
 /** Validate serialized frame scan structure reused by source and candidate caches. */
 function validFrameScanEvidence(f, { requireStaticInfo = true } = {}) {
   const staticOk = !requireStaticInfo ? (f?.staticInfo === undefined || (!!f.staticInfo && typeof f.staticInfo === 'object')) : (!!f?.staticInfo && typeof f.staticInfo === 'object');
+  const isTrailingNullOrNaN = v => v === null || (typeof v === 'number' && Number.isNaN(v));
   const timestampsOk = f?.timestamps === undefined
     ? !requireStaticInfo
-    : Array.isArray(f.timestamps) && f.timestamps.length === f.frames && f.timestamps.every(Number.isFinite);
+    : Array.isArray(f.timestamps) && f.timestamps.length === f.frames && (
+      f.timestamps.every(Number.isFinite)
+      || (requireStaticInfo && f.frames >= 2 && f.timestamps.slice(0, -1).every(Number.isFinite) && isTrailingNullOrNaN(f.timestamps[f.frames - 1]))
+    );
   return !!f && Number.isSafeInteger(f.frames) && f.frames > 0
     && timestampsOk
     && ['interlaced', 'dovi', 'hdr10plus', 'otherDynamic'].every(k => Number.isSafeInteger(f[k]) && f[k] >= 0)

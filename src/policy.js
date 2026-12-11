@@ -1668,15 +1668,30 @@ const compareVideoTimestamps = (source, output) => {
   if (sourceFrames!==outputFrames || a.length!==b.length) throw Error(`Video frame count differs (${summary})`);
   const missing=(timestamps)=>timestamps.flatMap((value,index)=>Number.isFinite(value)?[]:[index]).slice(0,5);
   const missingSource=missing(a),missingOutput=missing(b);
-  if (missingSource.length || missingOutput.length) {
+  const missingSourceTotal=a.filter(x=>!Number.isFinite(x)).length;
+  const missingOutputTotal=b.filter(x=>!Number.isFinite(x)).length;
+  // Legacy containers (e.g. AVI MPEG-4 ASP) often emit N/A timestamps on the final EOF-flushed source frame
+  const allowTrailingSourceFlush=missingOutputTotal===0 && missingSourceTotal===1 && a.length>=2 && !Number.isFinite(a[a.length-1]);
+  if ((missingSource.length && !allowTrailingSourceFlush) || missingOutput.length) {
     const describe=(indices,total)=>indices.length?`${indices.join(', ')}${total>indices.length?', …':''}`:'none';
-    const message=`Video presentation timestamps missing or invalid (${summary}; first source frame indexes: ${describe(missingSource,a.filter(x=>!Number.isFinite(x)).length)}; first output frame indexes: ${describe(missingOutput,b.filter(x=>!Number.isFinite(x)).length)})`;
+    const message=`Video presentation timestamps missing or invalid (${summary}; first source frame indexes: ${describe(missingSource,missingSourceTotal)}; first output frame indexes: ${describe(missingOutput,missingOutputTotal)})`;
     if(!missingSource.length)throw validationFailure('rejected','frames','video_timestamps_lost',message);
     throw validationUnavailable(message);
   }
   let isolatedOrderGlitches=0;
   const allowIsolatedOrderGlitch=a.length>=1000?1:0;
   for (let i=0;i<a.length;i++) {
+    if (allowTrailingSourceFlush && i===a.length-1) {
+      if (b[i]<=b[i-1]) {
+        throw validationFailure('rejected','frames','video_timestamp_order_changed',`Output video presentation timestamp is repeated or moves backwards at trailing frame ${i} (output ${b[i-1].toFixed(6)}s -> ${b[i].toFixed(6)}s)`);
+      }
+      if (i>=2 && a[i-1]>a[i-2]) {
+        const expectedTrailing=a[i-1]+(a[i-1]-a[i-2]);
+        const delta=Math.abs((expectedTrailing-a[0])-(b[i]-b[0]));
+        if (delta>0.05) throw Error(`Video presentation timestamp differs at trailing frame ${i} by ${delta.toFixed(3)}s (tolerance 0.050s)`);
+      }
+      continue;
+    }
     if (i>0 && ((a[i]>a[i-1] && b[i]<=b[i-1]) || (a[i]>=a[i-1] && b[i]<b[i-1]))) {
       const sourceStep=a[i]-a[i-1], outputStep=b[i]-b[i-1];
       const isSubFrameQuantizationTie=b[i]>=b[i-1] && sourceStep>=0 && sourceStep<=0.002+1e-6;

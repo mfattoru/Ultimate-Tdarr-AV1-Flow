@@ -1137,6 +1137,38 @@ test('hasVerifiedCandidateFrameTimestamps aligns with compareVideoTimestamps inc
  assert.equal(p.testHasVerifiedCandidateFrameTimestamps({frames:4,timestamps:[0,0.041,0.083,0.125]},{frames:4,timestamps:[0,0.041,0.083]}),false);
 });
 
+test('compareVideoTimestamps tolerates an isolated trailing flushed source frame timestamp when output is valid and monotonic',()=>{
+ assert.doesNotThrow(()=>p.testCompareTimes({frames:4,timestamps:[0.04,0.08,0.12,NaN]},{frames:4,timestamps:[0.04,0.08,0.12,0.16]}));
+ assert.doesNotThrow(()=>p.testCompareTimes({frames:4,timestamps:[0.04,0.08,0.12,null]},{frames:4,timestamps:[0,0.04,0.08,0.12]}));
+ assert.equal(p.testHasVerifiedCandidateFrameTimestamps({frames:4,timestamps:[0.04,0.08,0.12,NaN]},{frames:4,timestamps:[0.04,0.08,0.12,0.16]}),true);
+ assert.equal(p.testHasVerifiedCandidateFrameTimestamps({frames:4,timestamps:[0.04,0.08,0.12,null]},{frames:4,timestamps:[0,0.04,0.08,0.12]}),true);
+
+ assert.throws(
+  ()=>p.testCompareTimes({frames:4,timestamps:[0.04,0.08,0.12,NaN]},{frames:4,timestamps:[0.04,0.08,0.12,0.12]}),
+  e=>e?.validation?.code==='video_timestamp_order_changed'
+ );
+ assert.throws(
+  ()=>p.testCompareTimes({frames:4,timestamps:[0.04,0.08,0.12,NaN]},{frames:4,timestamps:[0.04,0.08,0.12,0.10]}),
+  e=>e?.validation?.code==='video_timestamp_order_changed'
+ );
+ assert.throws(
+  ()=>p.testCompareTimes({frames:4,timestamps:[0.04,0.08,0.12,NaN]},{frames:4,timestamps:[0.04,0.08,0.12,0.25]}),
+  /tolerance 0\.050s/
+ );
+
+ for (const badSource of [[0.04,NaN,0.12,0.16],[0.04,0.08,NaN,NaN],[NaN]]) {
+  assert.throws(
+   ()=>p.testCompareTimes({frames:badSource.length,timestamps:badSource},{frames:badSource.length,timestamps:badSource.map((_,i)=>0.04*(i+1))}),
+   e=>e?.validation?.code==='measurement_unavailable'
+  );
+ }
+
+ assert.throws(
+  ()=>p.testCompareTimes({frames:4,timestamps:[0.04,0.08,0.12,0.16]},{frames:4,timestamps:[0.04,0.08,0.12,NaN]}),
+  e=>e?.validation?.code==='video_timestamps_lost'
+ );
+});
+
 test('interlaced field-order classification and progressive CPU filter normalization',async t=>{
  assert.equal(typeof p.testIsInterlacedFieldOrderTag,'function');
  for(const tag of ['tt','tb','bt','bb','TT']) assert.equal(p.testIsInterlacedFieldOrderTag({field_order:tag}),true,tag);

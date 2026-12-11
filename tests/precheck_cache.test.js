@@ -147,3 +147,34 @@ test('source precheck cache optionally stores and independently validates Dolby 
   const legacyCaller=loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1});
   assert.equal(legacyCaller.hit,'full');
 });
+
+test('source precheck cache tolerates an isolated trailing NaN/null timestamp while candidate cache remains strict',t=>{
+  const entry={...fixture(t),sourceKey:'a'.repeat(64),candidateHash:'e'.repeat(64)};
+  const sig='d'.repeat(64);
+  const v1='1'.repeat(64), a1='2'.repeat(64);
+  const base=evidence();
+  const trailingMissing={...base,frameScan:{...base.frameScan,frames:4,timestamps:[0.04,0.08,0.12,NaN]}};
+
+  assert.equal(savePrecheckCache(entry,sig,trailingMissing),true);
+  const loadedLegacy=loadPrecheckCache(entry,sig);
+  assert.deepEqual(loadedLegacy.frameScan.timestamps,[0.04,0.08,0.12,null]);
+
+  assert.equal(saveSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1},trailingMissing),true);
+  const loadedSource=loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1});
+  assert.equal(loadedSource.hit,'full');
+  assert.deepEqual(loadedSource.frameScan.timestamps,[0.04,0.08,0.12,null]);
+
+  for (const badTimestamps of [
+    [0.04,NaN,0.12,0.16],
+    [0.04,0.08,NaN,NaN],
+    [NaN],
+    [0.04,0.08,0.12,'bad'],
+    [0.04,0.08,null,'bad']
+  ]) {
+    assert.equal(savePrecheckCache(entry,sig,{...base,frameScan:{...base.frameScan,frames:badTimestamps.length,timestamps:badTimestamps}}),false);
+    assert.equal(saveSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1},{...base,frameScan:{...base.frameScan,frames:badTimestamps.length,timestamps:badTimestamps}}),false);
+  }
+
+  assert.equal(saveCandidateFramesCache(entry,sig,trailingMissing.frameScan),false);
+  assert.equal(saveCandidateFramesCache(entry,sig,{...trailingMissing.frameScan,timestamps:[0.04,0.08,0.12,null]}),false);
+});
