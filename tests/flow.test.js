@@ -326,3 +326,13 @@ test('V16.20 engine filters attached-image diagnostics in subtitle scan and allo
  const decodeSections=Array.from(engine.matchAll(/\/\/ \[STAGE:decode:start\]([\s\S]*?)\/\/ \[STAGE:decode:end\]/g),m=>m[1]);
  assert.ok(decodeSections.some(section=>section.includes('a.subMsDtsSteps') && section.includes('outputDtsBackwardCount')),'decode stage signature must cover subMsDtsSteps and outputDtsBackwardCount');
 });
+
+test('V16.21 engine wires SVT-AV1 HDR params, av1_metadata BSF, HDR Vivid route, and seek-heal DTS recovery',()=>{
+ const runFfmpegBlock=engine.slice(engine.indexOf('const runFfmpeg ='),engine.indexOf('const cleanupChapters ='));
+ assert.ok(runFfmpegBlock.includes('buildSvtAv1HdrParams(hdrSource, "lp=4")'),'SVT-AV1 fallback must serialize HDR mastering/CLL metadata');
+ assert.ok(runFfmpegBlock.includes('buildAv1MetadataBsfArg('),'non-copy AV1 encodes must apply av1_metadata BSF when color tags are known');
+ assert.ok(engine.includes('hdrClass === "hdrvivid_hdr10"'),'engine must handle hdrvivid_hdr10 route');
+ assert.ok(engine.includes('removeHdrVivid:'),'engine must pass removeHdrVivid to buildVideoEncodeFilterChain');
+ assert.ok(engine.includes('validateVideoPacketDts(a,b,{isSeekHeal})'),'verifyVideoTimeline must pass isSeekHeal to validateVideoPacketDts');
+ assert.ok(engine.includes('seekHealDtsSlack'),'candidatePacketTimestampsVerified must handle bounded seek-heal derived DTS');
+});

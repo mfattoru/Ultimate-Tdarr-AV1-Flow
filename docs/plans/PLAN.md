@@ -1105,3 +1105,19 @@ Replace the single monolithic engine hash (`__PRECHECK_ENGINE_HASH__`) and candi
 - `src/validation.js`: Extend `measureStreamTimelinesBatch` and `validateVideoPacketDts`.
 - `scripts/build.py`: Call `filterSubtitleScanDiagnostics(diagnostic, streams)` in the ASS/SSA subtitle precheck and update `candidatePacketTimestampsVerified` in `STAGE:decode`.
 - `tests/subtitle_timing.test.js`, `tests/validation.test.js`, `tests/flow.test.js`: Add TDD tests, rebuild `flow.json`, and run `make check && python3 scripts/stage_signatures.py --check-isolation`.
+
+---
+
+# V16.21 Execution Plan — Production Failure Fixes (SVT-AV1 HDR Params, AV1 Color Metadata BSF, Seek-Heal MP4→MKV DTS, HDR Vivid, H.264 Macroblock Corruption)
+
+## Change Categorization
+- **In-Place Bug Fixes & HDR Vivid Feature Addition:**
+  1. **SVT-AV1 HDR Params (`src/policy.js`, `scripts/build.py`):** Add `parseSvtHdrRational` and `buildSvtAv1HdrParams` to serialize `Mastering display metadata` (`enable-hdr=1:mastering-display=...`) and non-zero `Content light level metadata` (`content-light=...`) into `-svtav1-params` on the `libsvtav1` HDR fallback path and include it in `currentEncodeSignature`.
+  2. **AV1 Color Metadata BSF (`src/policy.js`, `scripts/build.py`):** Add `buildAv1MetadataBsfArg` with ITU-T H.273 mappings (`color_primaries`, `transfer_characteristics`, `matrix_coefficients`, `color_range`) and pass `-bsf:v av1_metadata=...` on non-copy AV1 encodes (QSV and SVT-AV1) so per-frame `unknown` VUI fields cannot erase stream color signaling.
+  3. **Bounded MP4→MKV Seek-Heal DTS Derivation (`src/validation.js`, `scripts/build.py`):** Extend `validateVideoPacketDts(source, candidate, { isSeekHeal })` and `STAGE:decode` `candidatePacketTimestampsVerified` to tolerate up to 4 initial derived missing/non-increasing DTS transitions on seek-heal remuxes when `outputDtsBackwardCount` does not increase, routing directly to `timestamp-isolated` software decode.
+  4. **HDR Vivid (`CUVA 005.1`) → Static HDR10 (`src/policy.js`, `scripts/build.py`):** Track `hdrVivid` separately in `inspectVideoFrames`/`recordHdrFrame`, route verified HEVC BT.2020 PQ HDR Vivid sources to `hdrvivid_hdr10`, strip `DYNAMIC_HDR_VIVID` in `composeVideoFilterChain`, and enforce `rejectHdrVivid` on encoded output (while preserving `hdrVivid` on seek-heal remuxes).
+  5. **H.264 Macroblock Corruption Detection (`src/policy.js`):** Extend `VIDEO_BITSTREAM_CORRUPTION_RE` to recognize `error while decoding mb \d+ \d+` and `top block unavailable for requested intra mode` during source precheck.
+
+## Verification
+- Registered all 7 new top-level `src/policy.js` declarations in `scripts/stage_signatures.py`.
+- Added unit/contract tests in `tests/policy.test.js`, `tests/validation.test.js`, `tests/flow.test.js`, and `tests/flow_test_runtime.js`; rebuilt `flow.json` via `python3 scripts/build.py`; verified `npm test` and `npm run test:coverage`.

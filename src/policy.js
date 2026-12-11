@@ -1,6 +1,6 @@
 // QSV ICQ is global across resolution and HDR class; larger values produce lower quality.
 const DEFAULT_ICQ = 22;
-const VIDEO_BITSTREAM_CORRUPTION_RE = /invalid nal unit(?: size| type)|error splitting the input into nal units|missing picture in access unit|corrupt decoded frame|invalid data found when processing input|invalid bitstream|corrupt packet|packet corrupt|invalid obu|error parsing obu|invalid frame marker|invalid sync code|could not find ref with poc|concealing \d+.*(?:dc|ac|mv) errors|premature end of file|truncated (?:packet|frame)|unexpected end of file/i;
+const VIDEO_BITSTREAM_CORRUPTION_RE = /invalid nal unit(?: size| type)|error splitting the input into nal units|missing picture in access unit|corrupt decoded frame|invalid data found when processing input|invalid bitstream|corrupt packet|packet corrupt|invalid obu|error parsing obu|invalid frame marker|invalid sync code|could not find ref with poc|concealing \d+.*(?:dc|ac|mv) errors|error while decoding mb \d+ \d+|top block unavailable for requested intra mode|premature end of file|truncated (?:packet|frame)|unexpected end of file/i;
 const AUDIO_BITSTREAM_CORRUPTION_RE = /invalid data found when processing input|invalid bitstream|corrupt (?:input )?packet|packet corrupt|crc mismatch|frame crc mismatch|header missing|invalid frame size|invalid packet|input buffer exhausted|premature end of file|truncated (?:packet|frame)|unexpected end of file/i;
 const isKnownVideoCorruptionDiagnostic = text => !isVerificationInfrastructureDiagnostic(text) && VIDEO_BITSTREAM_CORRUPTION_RE.test(String(text || ''));
 const isKnownAudioCorruptionDiagnostic = text => !isVerificationInfrastructureDiagnostic(text) && AUDIO_BITSTREAM_CORRUPTION_RE.test(String(text || ''));
@@ -172,6 +172,7 @@ const validateAspect = (source, output, checkOutputFieldOrder = true) => {
 // HDR10-compatible Dolby Vision Profile 8.1 carries a plain HDR10 base layer.
 // Only an explicitly signaled single-layer source can take this downgrade.
 const isHdr10PlusSignal = value => /hdr10(?:\+|[ _-]*plus)|2094(?:[- ]?40|.{0,12}app.?4)/i.test(String(value || ''));
+const isHdrVividSignal = value => /hdr.?vivid|cuva/i.test(String(value || ''));
 // Free-text titles often repeat HDR labels in abbreviated forms (for example,
 // "SMPTE ST 2094 HDR10+ Profile B"). Classify only MediaInfo's structured HDR
 // fields; actual dynamic metadata is independently confirmed from decoded frames.
@@ -290,7 +291,7 @@ const isExplicitSdrColorTriplet = (video, info) => {
 };
 const isSdrWithOrphanStaticHdr = (video, info, scan) => {
   if (!isExplicitSdrColorTriplet(video, info)) return false;
-  if (!scan || scan.dovi || scan.hdr10plus || scan.otherDynamic || !scan.staticInfo || scan.staticInfo.conflict || scan.staticInfo.introSplice || scan.staticInfo.varyingCll) return false;
+  if (!scan || scan.dovi || scan.hdr10plus || scan.hdrVivid || scan.otherDynamic || !scan.staticInfo || scan.staticInfo.conflict || scan.staticInfo.introSplice || scan.staticInfo.varyingCll) return false;
   const side=video?.side_data_list || [];
   if (side.some(s => isDynamicHdrSignal(s.side_data_type) || /dovi configuration/i.test(String(s.side_data_type || '')))) return false;
   const hasStreamStatic=side.some(s => /mastering display metadata|content light level metadata/i.test(String(s.side_data_type || '')));
@@ -339,12 +340,20 @@ const determineHdrRoute = (video, info, scan) => {
   if (scan.interlaced) throw Error('Interlaced video is not supported');
   validateMediaInfoHdrColors(video, info);
   const infoText=mediaInfoHdrText(info), side=video.side_data_list || [];
-  const strippedInfo=infoText.replace(/hdr10(?:\+|[ _-]*plus)|(?:smpte(?:\s*st)?\s*)?2094(?:[- ]?40|.{0,12}app.?4)/gi,'');
+  const strippedInfo=infoText.replace(/hdr10(?:\+|[ _-]*plus)|(?:smpte(?:\s*st)?\s*)?2094(?:[- ]?40|.{0,12}app.?4)|hdr.?vivid|cuva/gi,'');
   const nonDolbyDynamic=side.filter(s=>isNonDolbyDynamic(s.side_data_type));
-  if (scan.otherDynamic || isNonDolbyDynamic(strippedInfo) || nonDolbyDynamic.some(s=>!isHdr10PlusSignal(s.side_data_type))) throw Error('Unsupported dynamic HDR metadata');
+  if (scan.otherDynamic || isNonDolbyDynamic(strippedInfo) || nonDolbyDynamic.some(s=>!isHdr10PlusSignal(s.side_data_type) && !isHdrVividSignal(s.side_data_type))) throw Error('Unsupported dynamic HDR metadata');
   const config=side.filter(s => /dovi configuration/i.test(String(s.side_data_type || '')));
   const saysDovi = /dolby vision|\bdovi\b/i.test(infoText) || scan.dovi > 0 || config.length > 0;
   const plusSignaled = isHdr10PlusSignal(infoText) || nonDolbyDynamic.some(s=>isHdr10PlusSignal(s.side_data_type));
+  const vividSignaled = isHdrVividSignal(infoText) || nonDolbyDynamic.some(s=>isHdrVividSignal(s.side_data_type));
+  if (scan.hdrVivid || vividSignaled) {
+    if (saysDovi || scan.hdr10plus || plusSignaled) throw Error('Hybrid HDR Vivid dynamic metadata with Dolby Vision or HDR10+ is not verified');
+    if (!isVerifiedHdrColorRange(video, info, true)) throw Error('HDR color range is not verified');
+    if (!scan.hdrVivid) throw Error('HDR Vivid dynamic metadata is not verified in decoded frames');
+    if (video.codec_name!=='hevc' || video.color_transfer!=='smpte2084' || video.color_primaries!=='bt2020' || video.color_space!=='bt2020nc') throw Error('HDR Vivid base layer color or codec is not verified');
+    return 'hdrvivid_hdr10';
+  }
   if (scan.hdr10plus || plusSignaled) {
     if (saysDovi) {
       if (!isVerifiedHdrColorRange(video, info, false)) throw Error('HDR color range is not verified as limited');
@@ -406,7 +415,7 @@ const recordHdrFrame = (line, scan) => {
   const checkSideData=text.indexOf('side_data_type=')>=0;
   const checkColor=Boolean(scan.colorInfo);
   let isFrame=false, interlacedVal=null, tsRaw=null;
-  let hasDovi=false, hasHdr10Plus=false, hasOtherDynamic=false;
+  let hasDovi=false, hasHdr10Plus=false, hasHdrVivid=false, hasOtherDynamic=false;
   let cTransfer, cPrimaries, cSpace, cRange;
   for (let segStart=0; segStart<=len; ) {
     let segEnd=text.indexOf('|', segStart);
@@ -429,6 +438,7 @@ const recordHdrFrame = (line, scan) => {
         const val=text.slice(eq+1, segEnd);
         if (/^Dolby Vision (?:RPU Data|Metadata)/i.test(val)) hasDovi=true;
         if (/SMPTE\s*2094-40|HDR10(?:\+|[ _-]*plus)/i.test(val)) hasHdr10Plus=true;
+        else if (isHdrVividSignal(val)) hasHdrVivid=true;
         else if (isNonDolbyDynamic(val)) hasOtherDynamic=true;
       } else if (checkColor && text.charCodeAt(segStart)===99) {
         if (cTransfer===undefined && kLen===14 && text.startsWith('color_transfer', segStart)) cTransfer=text.slice(eq+1, segEnd);
@@ -452,6 +462,7 @@ const recordHdrFrame = (line, scan) => {
   if (interlacedVal===1) scan.interlaced++;
   if (hasDovi) scan.dovi++;
   if (hasHdr10Plus) scan.hdr10plus++;
+  if (hasHdrVivid) scan.hdrVivid=(scan.hdrVivid || 0)+1;
   if (hasOtherDynamic) scan.otherDynamic++;
   if (scan.staticInfo) collectHdrFrameStatic(text, scan.staticInfo, scan.frames, frameTs);
   if (scan.colorInfo) {
@@ -612,7 +623,7 @@ const inspectVideoPackets = async (ffprobe, file, index, options={}) => {
 const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
   const scanMode=options.scanMode ?? getFrameScanMode();
   if(scanMode!=='full'&&scanMode!=='sampled') throw Error('TDARR_FRAME_SCAN_MODE must be "full" or "sampled"');
-  const scan={frames:0,interlaced:0,dovi:0,hdr10plus:0,otherDynamic:0};
+  const scan={frames:0,interlaced:0,dovi:0,hdr10plus:0,hdrVivid:0,otherDynamic:0};
   if (options.staticMetadata) {
     scan.staticInfo={mastering:null,light:null,conflict:false};
     if (options.allowIntroMasteringSplice) scan.staticInfo.allowIntroSplice=true;
@@ -669,6 +680,7 @@ const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
     if (scan.otherDynamic) throw Error('Unsupported dynamic HDR metadata detected in decoded frames');
     if (options.rejectDolbyVision && scan.dovi) throw Error('Dolby Vision metadata is not allowed in this output');
     if (options.rejectHdr10Plus && scan.hdr10plus) throw Error('HDR10+ metadata is not allowed in this output');
+    if (options.rejectHdrVivid && scan.hdrVivid) throw Error('HDR Vivid metadata is not allowed in this output');
     if (options.sourceBasic==='sdr') validateSdrFrameSignaling(options.sourceBasic,scan,options.expectedColor);
   };
   update(false);
@@ -958,7 +970,7 @@ const resolveHdrLight = async (metadata, route, getLevel6) => {
   if (!(Number.isInteger(max) && max>0 && max<=65535 && Number.isInteger(avg) && avg>0 && avg<=max)) {
     const unknownPair=light && Number(light.max_content)===0 && Number(light.max_average)===0;
     if (light && !unknownPair) throw Error('HDR10 content-light metadata is invalid');
-    if (route==='hdr10' || route==='hdr10plus_hdr10') {
+    if (route==='hdr10' || route==='hdr10plus_hdr10' || route==='hdrvivid_hdr10') {
       return {metadata:{...metadata,side_data_list:(metadata.side_data_list || []).filter(x=>x.side_data_type!=='Content light level metadata')},override:null};
     }
     if (!['dovi81_hdr10','dovi7_hdr10','dovi81_hdr10plus_hdr10','dovi7_hdr10plus_hdr10'].includes(route)) throw Error('HDR10 light metadata is absent or unspecified');
@@ -1393,11 +1405,71 @@ const hdrFrameMetadataRequirements = (source, optionalHdrStatic=false) => {
     requireMastering:!optionalHdrStatic && side.some(x=>x.side_data_type==='Mastering display metadata')
   };
 };
+const parseSvtHdrRational = value => {
+  if (value === undefined || value === null || String(value).trim() === '') return NaN;
+  const bits = String(value).trim().split('/');
+  const n = Number(bits[0]), d = bits.length === 2 ? Number(bits[1]) : 1;
+  return bits.length <= 2 && Number.isFinite(n) && Number.isFinite(d) && d > 0 ? n / d : NaN;
+};
+const buildSvtAv1HdrParams = (hdrSource, baseParams = 'lp=4') => {
+  const parts = baseParams ? [String(baseParams)] : [];
+  const side = hdrSource?.side_data_list || [];
+  const mastering = side.find(s => s.side_data_type === 'Mastering display metadata');
+  const light = side.find(s => s.side_data_type === 'Content light level metadata');
+  let hasHdrParam = false;
+  if (mastering) {
+    const gx = parseSvtHdrRational(mastering.green_x), gy = parseSvtHdrRational(mastering.green_y);
+    const bx = parseSvtHdrRational(mastering.blue_x), by = parseSvtHdrRational(mastering.blue_y);
+    const rx = parseSvtHdrRational(mastering.red_x), ry = parseSvtHdrRational(mastering.red_y);
+    const wpx = parseSvtHdrRational(mastering.white_point_x), wpy = parseSvtHdrRational(mastering.white_point_y);
+    const maxL = parseSvtHdrRational(mastering.max_luminance), minL = parseSvtHdrRational(mastering.min_luminance);
+    if ([gx, gy, bx, by, rx, ry, wpx, wpy, maxL, minL].every(Number.isFinite) && maxL > 0 && minL >= 0) {
+      parts.push('enable-hdr=1');
+      parts.push(`mastering-display=G(${gx.toFixed(4)},${gy.toFixed(4)})B(${bx.toFixed(4)},${by.toFixed(4)})R(${rx.toFixed(4)},${ry.toFixed(4)})WP(${wpx.toFixed(4)},${wpy.toFixed(4)})L(${maxL.toFixed(4)},${minL.toFixed(4)})`);
+      hasHdrParam = true;
+    }
+  }
+  if (light) {
+    const maxCll = Number(light.max_content), maxFall = Number(light.max_average);
+    if (Number.isInteger(maxCll) && maxCll > 0 && Number.isInteger(maxFall) && maxFall > 0) {
+      if (!hasHdrParam) parts.push('enable-hdr=1');
+      parts.push(`content-light=${maxCll},${maxFall}`);
+    }
+  }
+  return parts.join(':');
+};
+const AV1_META_PRIMARIES = {
+  bt709: 1, bt470m: 4, bt470bg: 5, smpte170m: 6, smpte240m: 7,
+  film: 8, bt2020: 9, smpte428: 10, smpte431: 11, smpte432: 12, 'jedec-p22': 22
+};
+const AV1_META_TRANSFER = {
+  bt709: 1, gamma22: 4, gamma28: 5, smpte170m: 6, smpte240m: 7,
+  linear: 8, 'iec61966-2-4': 11, bt1361e: 12, 'iec61966-2-1': 13,
+  'bt2020-10': 14, 'bt2020-12': 15, smpte2084: 16, smpte428: 17, 'arib-std-b67': 18
+};
+const AV1_META_MATRIX = {
+  gbr: 0, bt709: 1, fcc: 4, bt470bg: 5, smpte170m: 6, smpte240m: 7,
+  ycgco: 8, bt2020nc: 9, bt2020c: 10, 'chroma-derived-nc': 12, 'chroma-derived-c': 13, ictcp: 14
+};
+const buildAv1MetadataBsfArg = (color = {}) => {
+  const opts = [];
+  const tok = v => isUnknownColorValue(v) ? '' : String(v).trim().toLowerCase();
+  const p = AV1_META_PRIMARIES[tok(color.color_primaries)];
+  const t = AV1_META_TRANSFER[tok(color.color_transfer)];
+  const m = AV1_META_MATRIX[tok(color.color_space)];
+  const r = normalizeColorRange(color.color_range);
+  if (p !== undefined) opts.push(`color_primaries=${p}`);
+  if (t !== undefined) opts.push(`transfer_characteristics=${t}`);
+  if (m !== undefined) opts.push(`matrix_coefficients=${m}`);
+  if (r !== null) opts.push(`color_range=${r}`);
+  return opts.length ? `av1_metadata=${opts.join(':')}` : null;
+};
 const composeVideoFilterChain = (baseFilter, options={}) => {
   const filters=[];
   if (options.normalizeProgressiveFieldOrder) filters.push('setfield=mode=prog');
   if (options.removeDoviMetadata) filters.push('sidedata=mode=delete:type=DOVI_METADATA');
   if (options.removeHdr10Plus) filters.push('sidedata=mode=delete:type=DYNAMIC_HDR_PLUS');
+  if (options.removeHdrVivid) filters.push('sidedata=mode=delete:type=DYNAMIC_HDR_VIVID');
   if (options.removeMasteringDisplay) filters.push('sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA');
   if (options.removeContentLight) filters.push('sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL');
   if (baseFilter) filters.push(String(baseFilter));
@@ -1471,7 +1543,7 @@ const validateHlg = (source, output) => {
   for (const field of ['color_transfer','color_primaries','color_space','color_range']) if (!source[field] || source[field] !== output[field]) throw Error(`HLG color ${field} changed`);
   for (const v of [source,output]) if ((v.side_data_list || []).some(s=>isDynamicHdrSignal(s.side_data_type) || /mastering display|content light/i.test(String(s.side_data_type || '')))) throw Error('HLG has unexpected HDR metadata');
 };
-const isVerifiedSdr = (basic, scan) => basic === 'sdr' && !scan.dovi && !scan.hdr10plus && !scan.otherDynamic && !!scan.staticInfo && !scan.staticInfo.mastering && !scan.staticInfo.light && !scan.staticInfo.conflict;
+const isVerifiedSdr = (basic, scan) => basic === 'sdr' && !scan.dovi && !scan.hdr10plus && !scan.hdrVivid && !scan.otherDynamic && !!scan.staticInfo && !scan.staticInfo.mastering && !scan.staticInfo.light && !scan.staticInfo.conflict;
 
 const validateEffectiveSdrTransfer = (video,info,scan) => {
   const norm=x=>normalizeSdrTransfer(x) || normalizeColorToken(x);
@@ -1538,7 +1610,7 @@ const untaggedColorRangeArgs = (hdrClass,source) => {
   return ['-color_range',range];
 };
 const isUntaggedVideo = (video,info,scan) => {
-  if (!scan || !scan.frames || scan.interlaced || scan.dovi || scan.hdr10plus || scan.otherDynamic || !scan.staticInfo || scan.staticInfo.mastering || scan.staticInfo.light || scan.staticInfo.conflict || scan.colorInfo?.conflict) return false;
+  if (!scan || !scan.frames || scan.interlaced || scan.dovi || scan.hdr10plus || scan.hdrVivid || scan.otherDynamic || !scan.staticInfo || scan.staticInfo.mastering || scan.staticInfo.light || scan.staticInfo.conflict || scan.colorInfo?.conflict) return false;
   if ((video.side_data_list || []).some(s=>isDynamicHdrSignal(s.side_data_type) || /mastering display|content light/i.test(String(s.side_data_type || '')))) return false;
   for (const field of ['color_transfer','color_primaries','color_space']) if (!isUnknownColorValue(video[field]) || !isUnknownColorValue(scan.colorInfo?.observed?.[field])) return false;
   for (const [field,value] of Object.entries(info || {})) {

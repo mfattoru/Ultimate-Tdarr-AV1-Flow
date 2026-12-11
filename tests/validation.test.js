@@ -444,3 +444,32 @@ test('V16.20 measureStreamTimelinesBatch and validateVideoPacketDts tolerate Mat
     e=>e.validation?.outcome==='inconclusive'&&e.validation.code==='video_packet_dts_unverified'
   );
 });
+
+test('V16.21 validateVideoPacketDts allows bounded MP4->MKV initial DTS derivation only on seek-heal remuxes',()=>{
+  const {validateVideoPacketDts}=require('../src/validation');
+  const mp4Source={outputDtsNonIncreasingCount:0,outputDtsBackwardCount:0,subMsDtsSteps:0,missingDtsCount:0};
+  const bluesCluesCandidate={outputDtsNonIncreasingCount:2,outputDtsBackwardCount:0,subMsDtsSteps:0,missingDtsCount:2};
+  const statusUpdateCandidate={outputDtsNonIncreasingCount:0,outputDtsBackwardCount:0,subMsDtsSteps:0,missingDtsCount:2};
+
+  // Strict non-seek-heal rejects new DTS ties
+  assert.throws(
+    ()=>validateVideoPacketDts(mp4Source,bluesCluesCandidate,{isSeekHeal:false}),
+    e=>e.validation?.outcome==='inconclusive'&&e.validation.code==='video_packet_dts_unverified'
+  );
+  // Seek-heal allows bounded initial-packet derived missing/tied DTS (<= 4) with zero backward jumps
+  assert.doesNotThrow(()=>validateVideoPacketDts(mp4Source,bluesCluesCandidate,{isSeekHeal:true}));
+  assert.doesNotThrow(()=>validateVideoPacketDts(mp4Source,statusUpdateCandidate,{isSeekHeal:true}));
+  // Seek-heal still rejects backward DTS or exceeding bounded threshold (> 4)
+  assert.throws(
+    ()=>validateVideoPacketDts(mp4Source,{...bluesCluesCandidate,outputDtsBackwardCount:1},{isSeekHeal:true}),
+    e=>e.validation?.outcome==='inconclusive'&&e.validation.code==='video_packet_dts_unverified'
+  );
+  assert.throws(
+    ()=>validateVideoPacketDts(mp4Source,{...bluesCluesCandidate,outputDtsNonIncreasingCount:5},{isSeekHeal:true}),
+    e=>e.validation?.outcome==='inconclusive'&&e.validation.code==='video_packet_dts_unverified'
+  );
+  assert.throws(
+    ()=>validateVideoPacketDts(mp4Source,{...statusUpdateCandidate,missingDtsCount:5},{isSeekHeal:true}),
+    e=>e.validation?.outcome==='inconclusive'&&e.validation.code==='video_packet_dts_unverified'
+  );
+});

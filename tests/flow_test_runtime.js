@@ -70,6 +70,10 @@ const engineExports = {
   testIsSdrWithOrphanStaticHdr: 'isSdrWithOrphanStaticHdr',
   testHasFrameDolbyRpu: 'hasFrameDolbyRpu',
   testReconcileDolbyLevel6FrameCount: 'reconcileDolbyLevel6FrameCount',
+  testBuildSvtAv1HdrParams: 'buildSvtAv1HdrParams',
+  testBuildAv1MetadataBsfArg: 'buildAv1MetadataBsfArg',
+  testIsHdrVividSignal: 'isHdrVividSignal',
+  testIsKnownVideoCorruptionDiagnostic: 'isKnownVideoCorruptionDiagnostic',
   testValidate: 'validateOutput',
   releaseForTest: 'releaseCapacity'
 };

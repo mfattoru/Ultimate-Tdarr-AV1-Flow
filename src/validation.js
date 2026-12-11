@@ -87,14 +87,17 @@ const isNullMuxDtsOnlyDiagnostic=text=>{
   }
   return sawMuxDts;
 };
-const validateVideoPacketDts=(source,candidate)=>{
+const validateVideoPacketDts=(source,candidate,options={})=>{
   const before=source?.outputDtsNonIncreasingCount,after=candidate?.outputDtsNonIncreasingCount;
   if(!Number.isSafeInteger(before)||before<0||!Number.isSafeInteger(after)||after<0)
     throw validationUnavailable('Video packet DTS ordering could not be measured');
   const beforeBack=Number.isSafeInteger(source?.outputDtsBackwardCount)&&source.outputDtsBackwardCount>=0?source.outputDtsBackwardCount:0;
   const afterBack=Number.isSafeInteger(candidate?.outputDtsBackwardCount)&&candidate.outputDtsBackwardCount>=0?candidate.outputDtsBackwardCount:0;
   const subMsSteps=Number.isSafeInteger(source?.subMsDtsSteps)&&source.subMsDtsSteps>0?source.subMsDtsSteps:0;
-  if(afterBack>beforeBack||after>before+subMsSteps)throw validationFailure('inconclusive','timelines','video_packet_dts_unverified',`Candidate video has ${after} non-increasing DTS transitions; source has ${before}. Review packet timing before replacement.`);
+  const seekHealTolerance=options?.isSeekHeal===true?4:0;
+  const beforeMissing=Number.isSafeInteger(source?.missingDtsCount)&&source.missingDtsCount>=0?source.missingDtsCount:0;
+  const afterMissing=Number.isSafeInteger(candidate?.missingDtsCount)&&candidate.missingDtsCount>=0?candidate.missingDtsCount:0;
+  if(afterBack>beforeBack||after>before+subMsSteps+seekHealTolerance||(seekHealTolerance>0&&afterMissing>beforeMissing+seekHealTolerance))throw validationFailure('inconclusive','timelines','video_packet_dts_unverified',`Candidate video has ${after} non-increasing DTS transitions; source has ${before}. Review packet timing before replacement.`);
 };
 const validateRetainedAttachments=(sourceStreams,candidateStreams,sourceIndices)=>{
   if(!Array.isArray(sourceStreams)||!Array.isArray(candidateStreams)||!Array.isArray(sourceIndices))

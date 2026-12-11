@@ -413,7 +413,7 @@ test('frame inspection uses real ffprobe output and counts decoded frames',async
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'v5-frames-')),file=path.join(dir,'test.mkv');
  try {
    child.execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=12:duration=2','-c:v','libx264','-y',file],{stdio:'ignore'});
-   assert.deepEqual(await p.testScanFrames('ffprobe',file,0,{scanMode:'full'}),{frames:24,interlaced:0,dovi:0,hdr10plus:0,otherDynamic:0});
+   assert.deepEqual(await p.testScanFrames('ffprobe',file,0,{scanMode:'full'}),{frames:24,interlaced:0,dovi:0,hdr10plus:0,hdrVivid:0,otherDynamic:0});
  } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -488,10 +488,11 @@ test('HDR10 output may not retain a Dolby Vision configuration',()=>{
  assert.throws(()=>p.testHdr(v,{...v,side_data_list:[md,cll,dvConfig]}),/Dolby/i);
 });
 
-test('frame scanning recognizes HDR Vivid as unsupported dynamic metadata',()=>{
- const scan={frames:0,interlaced:0,dovi:0,hdr10plus:0,otherDynamic:0};
+test('frame scanning recognizes HDR Vivid CUVA 005.1 dynamic metadata separately from unsupported formats',()=>{
+ const scan={frames:0,interlaced:0,dovi:0,hdr10plus:0,hdrVivid:0,otherDynamic:0};
  p.testRecordFrame('interlaced_frame=0|side_data_type=HDR Dynamic Metadata CUVA 005.1 2021 (Vivid)',scan);
- assert.equal(scan.otherDynamic,1);
+ assert.equal(scan.hdrVivid,1);
+ assert.equal(scan.otherDynamic,0);
 });
 
 test('frame scanner flags changing mastering metadata across the source',()=>{
@@ -1808,4 +1809,77 @@ if(args.includes('-show_packets')){
  } finally {
   fs.rmSync(tempDir,{recursive:true,force:true});
  }
+});
+
+test('V16.21 buildSvtAv1HdrParams serializes mastering display and content-light metadata for SVT-AV1',()=>{
+ assert.equal(typeof p.testBuildSvtAv1HdrParams,'function');
+ const mastering={
+  side_data_type:'Mastering display metadata',
+  red_x:'35400/50000',red_y:'14600/50000',
+  green_x:'8500/50000',green_y:'39850/50000',
+  blue_x:'6550/50000',blue_y:'2300/50000',
+  white_point_x:'15635/50000',white_point_y:'16450/50000',
+  min_luminance:'50/10000',max_luminance:'40000000/10000'
+ };
+ const cll={side_data_type:'Content light level metadata',max_content:820,max_average:807};
+ assert.equal(
+  p.testBuildSvtAv1HdrParams({side_data_list:[mastering,cll]},'lp=4'),
+  'lp=4:enable-hdr=1:mastering-display=G(0.1700,0.7970)B(0.1310,0.0460)R(0.7080,0.2920)WP(0.3127,0.3290)L(4000.0000,0.0050):content-light=820,807'
+ );
+ // Zero or missing CLL omits content-light while keeping mastering display
+ assert.equal(
+  p.testBuildSvtAv1HdrParams({side_data_list:[mastering,{side_data_type:'Content light level metadata',max_content:0,max_average:0}]},'lp=4'),
+  'lp=4:enable-hdr=1:mastering-display=G(0.1700,0.7970)B(0.1310,0.0460)R(0.7080,0.2920)WP(0.3127,0.3290)L(4000.0000,0.0050)'
+ );
+ // Missing mastering display returns baseParams unchanged (or with valid CLL)
+ assert.equal(p.testBuildSvtAv1HdrParams({side_data_list:[]},'lp=4'),'lp=4');
+ assert.equal(p.testBuildSvtAv1HdrParams({side_data_list:[{...mastering,max_luminance:'0/0'}]},'lp=4'),'lp=4');
+});
+
+test('V16.21 buildAv1MetadataBsfArg maps SDR and HDR FFmpeg color tags to ITU-T H.273 codes',()=>{
+ assert.equal(typeof p.testBuildAv1MetadataBsfArg,'function');
+ assert.equal(
+  p.testBuildAv1MetadataBsfArg({color_primaries:'bt709',color_transfer:'bt709',color_space:'bt709',color_range:'tv'}),
+  'av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv'
+ );
+ assert.equal(
+  p.testBuildAv1MetadataBsfArg({color_primaries:'bt2020',color_transfer:'smpte2084',color_space:'bt2020nc',color_range:'tv'}),
+  'av1_metadata=color_primaries=9:transfer_characteristics=16:matrix_coefficients=9:color_range=tv'
+ );
+ assert.equal(
+  p.testBuildAv1MetadataBsfArg({color_primaries:'bt2020',color_transfer:'arib-std-b67',color_space:'bt2020nc',color_range:'tv'}),
+  'av1_metadata=color_primaries=9:transfer_characteristics=18:matrix_coefficients=9:color_range=tv'
+ );
+ assert.equal(
+  p.testBuildAv1MetadataBsfArg({color_primaries:'bt470bg',color_transfer:'smpte170m',color_space:'bt470bg',color_range:'pc'}),
+  'av1_metadata=color_primaries=5:transfer_characteristics=6:matrix_coefficients=5:color_range=pc'
+ );
+ assert.equal(
+  p.testBuildAv1MetadataBsfArg({color_primaries:'unknown',color_transfer:'unspecified',color_space:'bt709',color_range:'unknown'}),
+  'av1_metadata=matrix_coefficients=1'
+ );
+ assert.equal(p.testBuildAv1MetadataBsfArg({color_primaries:'unknown',color_transfer:'unknown',color_space:'unknown',color_range:'unknown'}),null);
+});
+
+test('V16.21 HDR Vivid CUVA 005.1 routes to static HDR10 conversion and strips DYNAMIC_HDR_VIVID',()=>{
+ assert.equal(typeof p.testIsHdrVividSignal,'function');
+ assert.equal(p.testIsHdrVividSignal('HDR Dynamic Metadata CUVA 005.1 2021 (Vivid)'),true);
+ assert.equal(p.testIsHdrVividSignal('HDR Vivid, Version 1'),true);
+ assert.equal(p.testIsHdrVividSignal('HDR10+'),false);
+ assert.equal(p.testIsHdrVividSignal('Dolby Vision'),false);
+
+ const vividInfo={HDR_Format:'HDR Vivid, Version 1',colour_primaries:'BT.2020',transfer_characteristics:'PQ',matrix_coefficients:'BT.2020 non-constant',colour_range:'Limited'};
+ assert.equal(p.testHdrRoute(pqVideo,vividInfo,{...pqScan,hdrVivid:2}),'hdrvivid_hdr10');
+ assert.throws(()=>p.testHdrRoute(pqVideo,vividInfo,pqScan),/dynamic/i);
+ assert.throws(()=>p.testHdrRoute({...pqVideo,color_transfer:'bt709'},vividInfo,{...pqScan,hdrVivid:2}),/color|HDR/i);
+ assert.throws(()=>p.testHdrRoute({...pqVideo,side_data_list:[dvConfig]},vividInfo,{...pqScan,hdrVivid:2,dovi:2}),/hybrid|HDR Vivid|dynamic/i);
+ assert.throws(()=>p.testHdrRoute(pqVideo,{HDR_Format:'HDR10+ / HDR Vivid'},{...pqScan,hdrVivid:2,hdr10plus:2}),/hybrid|HDR Vivid|dynamic/i);
+ assert.ok(p.testVideoEncodeFilter({hdrClass:'hdrvivid_hdr10',is10Bit:true,useSoftwareFallback:true,removeHdrVivid:true}).includes('sidedata=mode=delete:type=DYNAMIC_HDR_VIVID'));
+});
+
+test('V16.21 isKnownVideoCorruptionDiagnostic detects H.264 macroblock decode errors',()=>{
+ assert.equal(typeof p.testIsKnownVideoCorruptionDiagnostic,'function');
+ assert.equal(p.testIsKnownVideoCorruptionDiagnostic('[h264 @ 0x55] top block unavailable for requested intra mode -1'),true);
+ assert.equal(p.testIsKnownVideoCorruptionDiagnostic('[h264 @ 0x55] error while decoding MB 49 0, bytestream 412181'),true);
+ assert.equal(p.testIsKnownVideoCorruptionDiagnostic('Cannot allocate memory'),false);
 });

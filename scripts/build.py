@@ -193,7 +193,8 @@ one("  const a=await measureStreamTimeline(ffprobe,source,sourceIndex,'video');\
     a=await measureStreamTimeline(ffprobe,source,sourceIndex,'video',sourceProgress,durationHints?.source,'source');
     b=await measureStreamTimeline(ffprobe,output,outputIndex,'video',outputProgress,durationHints?.output,'candidate');
   });''')
-one('''  const tolerance=Math.max(0.5,a.duration*0.005);''', '''  validateVideoPacketDts(a,b);
+one('''  const tolerance=Math.max(0.5,a.duration*0.005);''', '''  const isSeekHeal=durationHints?.isSeekHeal===true;
+  validateVideoPacketDts(a,b,{isSeekHeal});
   if(typeof durationHints?.log==='function')durationHints.log(`[Video packets] Non-increasing DTS transitions: source ${a.outputDtsNonIncreasingCount}, candidate ${b.outputDtsNonIncreasingCount}; missing DTS: source ${a.missingDtsCount}, candidate ${b.missingDtsCount}.`);
   const tolerance=Math.max(0.5,a.duration*0.005);''')
 one('''async function measureStreamTimeline(ffprobe, file, streamIndex, type) {
@@ -227,11 +228,12 @@ async function measureStreamTimeline(ffprobe, file, streamIndex, type, onProgres
 }''')
 one("  const decode=['-v','error','-xerror','-i',output,'-map',`0:${outputIndex}`];", "  const arcDevice=process.env.TDARR_ARC_DEVICE || '/dev/dri/renderD129';\n  const decode=['-v','error','-xerror','-progress','pipe:1','-nostats','-init_hw_device',`vaapi=va:${arcDevice}`,'-init_hw_device','qsv=hw@va','-hwaccel','qsv','-hwaccel_device','hw','-hwaccel_output_format','qsv','-i',output,'-map',`0:${outputIndex}`];")
 one("  for (const [,dstIndex] of tracks.audio) decode.push('-map',`0:${dstIndex}`);", '')
-one('  await runTimelineProcess(ffmpeg,decode);', '''  const candidatePacketTimestampsVerified=durationHints?.strictCandidateFrames===true && a.totalPackets>0 && b.totalPackets>0 && b.missingDtsCount<=a.missingDtsCount && (b.outputDtsBackwardCount||0)<=(a.outputDtsBackwardCount||0) && b.outputDtsNonIncreasingCount<=a.outputDtsNonIncreasingCount+(a.subMsDtsSteps||0);
-  const proactiveTimestampIsolated=candidatePacketTimestampsVerified && b.outputDtsNonIncreasingCount>0;
+one('  await runTimelineProcess(ffmpeg,decode);', '''  const seekHealDtsSlack=isSeekHeal?4:0;
+  const candidatePacketTimestampsVerified=durationHints?.strictCandidateFrames===true && a.totalPackets>0 && b.totalPackets>0 && b.missingDtsCount<=a.missingDtsCount+seekHealDtsSlack && (b.outputDtsBackwardCount||0)<=(a.outputDtsBackwardCount||0) && b.outputDtsNonIncreasingCount<=a.outputDtsNonIncreasingCount+(a.subMsDtsSteps||0)+seekHealDtsSlack;
+  const proactiveTimestampIsolated=candidatePacketTimestampsVerified && (b.outputDtsNonIncreasingCount>0 || (isSeekHeal && b.missingDtsCount>a.missingDtsCount));
   let videoAttemptCount=0,audioAttemptCount=0;
   if(proactiveTimestampIsolated && typeof durationHints?.log==='function'){
-    durationHints.log(`[Validation decode] Candidate has ${b.outputDtsNonIncreasingCount} verified matched DTS tie(s) (source ${a.outputDtsNonIncreasingCount}); bypassing null-mux decode for direct timestamp-isolated software decode.`);
+    durationHints.log(`[Validation decode] Candidate has ${b.outputDtsNonIncreasingCount} DTS tie(s) and ${b.missingDtsCount} missing DTS (source ${a.outputDtsNonIncreasingCount}/${a.missingDtsCount}); bypassing null-mux decode for direct timestamp-isolated software decode.`);
   }
   const initialVideoDecodeStatus=proactiveTimestampIsolated
     ?"Validation: timestamp-isolated software decode"
@@ -305,7 +307,7 @@ one('  await runTimelineProcess(ffmpeg,decode);', '''  const candidatePacketTime
       } finally {if(typeof assertSourceStable==='function')assertSourceStable();}
     }
   });''')
-one('  return await verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks);', '  return await validationStage(validationReport,"timelines",()=>verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks, expected.updateWorker, {source:resolveProbeDuration(src),output:resolveProbeDuration(dst),log:expected.log,verifiedFrames:outputFrameScan?.frames,strictCandidateFrames:hasVerifiedCandidateFrameTimestamps(expected.sourceFrameScan, outputFrameScan),progressPlan:expected.progressPlan || createStageProgressPlan({})}, expected.assertOriginalUnchanged, expected.audioTimestampRepairIndices || [],validationReport,useQsvDecode(video[0])),"rejected");')
+one('  return await verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks);', '  return await validationStage(validationReport,"timelines",()=>verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks, expected.updateWorker, {source:resolveProbeDuration(src),output:resolveProbeDuration(dst),log:expected.log,verifiedFrames:outputFrameScan?.frames,strictCandidateFrames:hasVerifiedCandidateFrameTimestamps(expected.sourceFrameScan, outputFrameScan),isSeekHeal:isStreamCopyFallback,progressPlan:expected.progressPlan || createStageProgressPlan({})}, expected.assertOriginalUnchanged, expected.audioTimestampRepairIndices || [],validationReport,useQsvDecode(video[0])),"rejected");')
 one('    const specific = lines.filter(l => /error|failed|unsupported|invalid|cannot|only one of them|ratecontrol|qsv|vaapi/i.test(l));\n    const chosen = specific.length > 0 ? specific.slice(-3) : lines.slice(-3);\n    return chosen.join(" | ").substring(0, 240);',
 r'''    const specific = lines.filter(l => /\b(?:error|failed|unsupported|invalid|cannot|could not|only one of them|ratecontrol)\b/i.test(l)
       && !/discarding stream metadata .* because the stream is being re-encoded/i.test(l));
@@ -811,6 +813,7 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
     if(typeof expected.assertOriginalUnchanged==='function')expected.assertOriginalUnchanged();
     const allowSourceDovi = isStreamCopyFallback && (expected.sourceFrameScan?.dovi || 0) > 0;
     const allowSourceHdr10Plus = isStreamCopyFallback && (expected.sourceFrameScan?.hdr10plus || 0) > 0;
+    const allowSourceHdrVivid = isStreamCopyFallback && (expected.sourceFrameScan?.hdrVivid || 0) > 0;
     const candFramesRef = expected.quarantineEntry;
     const candFramesSig = expected.candidateFramesSignature;
     const cachedCandidateFrames = (candFramesRef && candFramesSig)
@@ -820,7 +823,7 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
       outputFrameScan = cachedCandidateFrames.frameScan;
       if (typeof expected.log === 'function') expected.log(`[Validation frames] Reused ${outputFrameScan.frames} verified candidate frames.`);
     } else {
-      outputFrameScan = await inspectVideoFrames(ffprobeBin,outputPath,video[0].index,{scanMode:expected.scanMode ?? getFrameScanMode(),staticMetadata:!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanStaticHdr,timestamps:!!expected.sourceFrameScan,failFast:true,scanRole:"candidate",rejectDolbyVision:(!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanDovi) && !allowSourceDovi,rejectHdr10Plus:(!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanDovi || !!expected.stripOrphanStaticHdr) && !allowSourceHdr10Plus,threads:getDecodeThreadCount(),expectedColor:video[0],expectedFrames,expectedDuration:Number(dst.format?.duration || 0),assertUnchanged:expected.assertOriginalUnchanged,onProgress:(frames,total,complete,fps,ratio)=>{const r=complete?1:Number.isFinite(ratio)?Math.min(0.99,Math.max(0,ratio)):total>0?Math.min(0.99,frames/total):0;reportWorkerProgress(expected.updateWorker,{percentage:stageProgressValue(candidateFrameRange,r),fps,status:expected.scanMode==="sampled"?"Validation: packet + sampled output scan":"Validation: output frame, color, and HDR scan"});}});
+      outputFrameScan = await inspectVideoFrames(ffprobeBin,outputPath,video[0].index,{scanMode:expected.scanMode ?? getFrameScanMode(),staticMetadata:!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanStaticHdr,timestamps:!!expected.sourceFrameScan,failFast:true,scanRole:"candidate",rejectDolbyVision:(!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanDovi) && !allowSourceDovi,rejectHdr10Plus:(!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanDovi || !!expected.stripOrphanStaticHdr) && !allowSourceHdr10Plus,rejectHdrVivid:(!!expected.hdr10 || !!expected.hlg || !!expected.untagged || !!expected.stripOrphanDovi || !!expected.stripOrphanStaticHdr) && !allowSourceHdrVivid,threads:getDecodeThreadCount(),expectedColor:video[0],expectedFrames,expectedDuration:Number(dst.format?.duration || 0),assertUnchanged:expected.assertOriginalUnchanged,onProgress:(frames,total,complete,fps,ratio)=>{const r=complete?1:Number.isFinite(ratio)?Math.min(0.99,Math.max(0,ratio)):total>0?Math.min(0.99,frames/total):0;reportWorkerProgress(expected.updateWorker,{percentage:stageProgressValue(candidateFrameRange,r),fps,status:expected.scanMode==="sampled"?"Validation: packet + sampled output scan":"Validation: output frame, color, and HDR scan"});}});
       if (typeof expected.log === 'function') expected.log(`[Validation frames] Scanned ${outputFrameScan.frames} candidate frames${outputFrameScan.scanMode==="sampled"?` (sampled ${outputFrameScan.sampledFrames} decoded frames)`:""}.`);
       if (candFramesRef && candFramesSig) {
         saveCandidateFramesCache(candFramesRef, candFramesSig, outputFrameScan);
@@ -841,7 +844,7 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
       const expectedDovi = expected.sourceFrameScan?.dovi || 0;
       const isSampledDynamic = outputFrameScan.scanMode === "sampled" || expected.sourceFrameScan?.scanMode === "sampled";
       const doviMismatch = isSampledDynamic ? outputFrameScan.dovi < 1 : outputFrameScan.dovi !== expectedDovi;
-      if (expectedDovi < 1 || outputFrameScan.interlaced || outputFrameScan.otherDynamic || outputFrameScan.hdr10plus || doviMismatch) {
+      if (expectedDovi < 1 || outputFrameScan.interlaced || outputFrameScan.otherDynamic || outputFrameScan.hdr10plus || outputFrameScan.hdrVivid || doviMismatch) {
         throw new Error("Stream-copied HDR output changed dynamic metadata or interlacing");
       }
       const sourceVideoStream = (src.streams || []).find(s => s.codec_type === "video") || {};
@@ -863,34 +866,36 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
       validateHdr10(sourceHdrCopy, outputHdrCopy, {allowDynamicHdr: true});
       const expectedDovi = expected.sourceFrameScan?.dovi || 0;
       const expectedHdr10Plus = expected.sourceFrameScan?.hdr10plus || 0;
+      const expectedHdrVivid = expected.sourceFrameScan?.hdrVivid || 0;
       const isSampledDynamic = outputFrameScan.scanMode === "sampled" || expected.sourceFrameScan?.scanMode === "sampled";
       const doviMismatch = isSampledDynamic ? ((outputFrameScan.dovi > 0) !== (expectedDovi > 0)) : (outputFrameScan.dovi !== expectedDovi);
       const hdr10PlusMismatch = isSampledDynamic ? ((outputFrameScan.hdr10plus > 0) !== (expectedHdr10Plus > 0)) : (outputFrameScan.hdr10plus !== expectedHdr10Plus);
-      if (outputFrameScan.interlaced || outputFrameScan.otherDynamic || doviMismatch || hdr10PlusMismatch) {
+      const hdrVividMismatch = isSampledDynamic ? ((outputFrameScan.hdrVivid > 0) !== (expectedHdrVivid > 0)) : (outputFrameScan.hdrVivid !== expectedHdrVivid);
+      if (outputFrameScan.interlaced || outputFrameScan.otherDynamic || doviMismatch || hdr10PlusMismatch || hdrVividMismatch) {
         throw new Error("Stream-copied HDR output changed dynamic metadata or interlacing");
       }
       const copyHdrRequirements = hdrFrameMetadataRequirements(sourceHdrCopy, expected.optionalHdrStatic);
       checkHdrFrameStatic(sourceHdrCopy, outputFrameScan, copyHdrRequirements.requireLight, copyHdrRequirements.requireMastering);
     } else {
       validateHdr10(expected.sourceHdr, video[0]);
-      if (outputFrameScan.interlaced || outputFrameScan.dovi || outputFrameScan.hdr10plus || outputFrameScan.otherDynamic) throw new Error("HDR10 output contains unexpected dynamic metadata or interlacing");
+      if (outputFrameScan.interlaced || outputFrameScan.dovi || outputFrameScan.hdr10plus || outputFrameScan.hdrVivid || outputFrameScan.otherDynamic) throw new Error("HDR10 output contains unexpected dynamic metadata or interlacing");
       const hdrRequirements=hdrFrameMetadataRequirements(expected.sourceHdr,expected.optionalHdrStatic);
       checkHdrFrameStatic(expected.sourceHdr,outputFrameScan,hdrRequirements.requireLight,hdrRequirements.requireMastering);
     }
   }
   if (expected.hlg) {
     validateHlg(expected.sourceHdr,video[0]);
-    if (outputFrameScan.interlaced || outputFrameScan.dovi || outputFrameScan.hdr10plus || outputFrameScan.otherDynamic || outputFrameScan.staticInfo.mastering || outputFrameScan.staticInfo.light || outputFrameScan.staticInfo.conflict) throw Error("HLG output contains unexpected HDR metadata");
+    if (outputFrameScan.interlaced || outputFrameScan.dovi || outputFrameScan.hdr10plus || outputFrameScan.hdrVivid || outputFrameScan.otherDynamic || outputFrameScan.staticInfo.mastering || outputFrameScan.staticInfo.light || outputFrameScan.staticInfo.conflict) throw Error("HLG output contains unexpected HDR metadata");
   }
   if (expected.untagged) {
     validateUntaggedOutput(expected.sdrSource,video[0],outputFrameScan);
-    if (outputFrameScan.interlaced || outputFrameScan.dovi || outputFrameScan.hdr10plus || outputFrameScan.otherDynamic || outputFrameScan.staticInfo.mastering || outputFrameScan.staticInfo.light || outputFrameScan.staticInfo.conflict) throw Error("Untagged output contains unexpected HDR metadata");
+    if (outputFrameScan.interlaced || outputFrameScan.dovi || outputFrameScan.hdr10plus || outputFrameScan.hdrVivid || outputFrameScan.otherDynamic || outputFrameScan.staticInfo.mastering || outputFrameScan.staticInfo.light || outputFrameScan.staticInfo.conflict) throw Error("Untagged output contains unexpected HDR metadata");
   }
   if (!expected.hdr10 && !expected.hlg && !expected.untagged && !isStreamCopyFallback && (expected.stripOrphanDovi || expected.stripOrphanStaticHdr)) {
     if ((video[0].side_data_list || []).some(s => isDynamicHdrSignal(s.side_data_type) || /dovi configuration/i.test(String(s.side_data_type || '')) || (expected.stripOrphanStaticHdr && /mastering display|content light/i.test(String(s.side_data_type || ''))))) {
       throw Error("SDR output retains unexpected orphan HDR metadata");
     }
-    if (outputFrameScan.interlaced || outputFrameScan.dovi || outputFrameScan.hdr10plus || outputFrameScan.otherDynamic || (expected.stripOrphanStaticHdr && (outputFrameScan.staticInfo?.mastering || outputFrameScan.staticInfo?.light || outputFrameScan.staticInfo?.conflict))) {
+    if (outputFrameScan.interlaced || outputFrameScan.dovi || outputFrameScan.hdr10plus || outputFrameScan.hdrVivid || outputFrameScan.otherDynamic || (expected.stripOrphanStaticHdr && (outputFrameScan.staticInfo?.mastering || outputFrameScan.staticInfo?.light || outputFrameScan.staticInfo?.conflict))) {
       throw Error("SDR output frame scan retains unexpected HDR metadata");
     }
   }
@@ -916,7 +921,7 @@ one('  const isEncodedByUs = Boolean(encodedByKey && String(formatTags[encodedBy
       if (!effectiveRange) throw new Error("Untagged SDR YUV range could not be inferred safely");
       sdrSource.color_range=effectiveRange;
       log(`[Color] Input transfer, primaries, and matrix are unspecified; using ${effectiveRange==='tv'?'TV limited':'PC full'} range for the untagged SDR YUV encode.`);
-    } else if (preflightDoviRoute === "orphan_dovi_sdr" && isExplicitSdrColorTriplet(mainVideo, infoVideos[0]) && !frameScan.dovi && !frameScan.hdr10plus && !frameScan.otherDynamic && !frameScan.staticInfo?.conflict && !frameScan.staticInfo?.introSplice && !frameScan.staticInfo?.varyingCll) {
+    } else if (preflightDoviRoute === "orphan_dovi_sdr" && isExplicitSdrColorTriplet(mainVideo, infoVideos[0]) && !frameScan.dovi && !frameScan.hdr10plus && !frameScan.hdrVivid && !frameScan.otherDynamic && !frameScan.staticInfo?.conflict && !frameScan.staticInfo?.introSplice && !frameScan.staticInfo?.varyingCll) {
       validateEffectiveSdrTransfer(mainVideo, infoVideos[0], frameScan);
       validateSdrFrameSignaling("sdr", frameScan, mainVideo);
       sdrSource = effectiveSdrSource(mainVideo, infoVideos[0], frameScan);
@@ -962,7 +967,7 @@ one('  const isEncodedByUs = Boolean(encodedByKey && String(formatTags[encodedBy
         } else {
           const mediaInfoHdrSeed=hdrClass==="hdr10"?seedHdrMetadataFromMediaInfo(mainVideo,infoVideos[0],frameScan.staticInfo):{video:mainVideo,added:[],contentLightOverride:null};
           if(mediaInfoHdrSeed.added.length)log(`[HDR metadata] Filled missing FFprobe side data from stream-sourced MediaInfo fields: ${mediaInfoHdrSeed.added.join(", ")}. Candidate metadata must still match these values.`);
-          hdrSource = mergeHdrMetadata(mediaInfoHdrSeed.video,readHdrFrames(ffprobeBin,inputPath,mainVideo.index),{allowMissingLight:canUseDolbyLevel6 || hdrClass==="hdr10plus_hdr10",allowMissingAll:hdrClass==="hdr10"});
+          hdrSource = mergeHdrMetadata(mediaInfoHdrSeed.video,readHdrFrames(ffprobeBin,inputPath,mainVideo.index),{allowMissingLight:canUseDolbyLevel6 || hdrClass==="hdr10plus_hdr10" || hdrClass==="hdrvivid_hdr10",allowMissingAll:hdrClass==="hdr10"});
           const introNorm = normalizeIntroMasteringSplice(hdrSource, frameScan);
           if (introNorm.normalized) {
             const n = introNorm.normalized;
@@ -1003,6 +1008,10 @@ one('  const isEncodedByUs = Boolean(encodedByKey && String(formatTags[encodedBy
       }
       if (hdrClass === "hdr10plus_hdr10") {
         args.variables.user.hdr_conversion = "HDR10+ to HDR10 base layer; HDR10+ dynamic metadata removed";
+        log(`[HDR] ${args.variables.user.hdr_conversion}`);
+      }
+      if (hdrClass === "hdrvivid_hdr10") {
+        args.variables.user.hdr_conversion = "HDR Vivid to HDR10 static base; HDR Vivid dynamic metadata removed";
         log(`[HDR] ${args.variables.user.hdr_conversion}`);
       }
       if (hdrClass === "dovi81_hdr10plus_hdr10") {
@@ -1118,6 +1127,7 @@ one('''      if (useHybrid) {
         useSoftwareFallback,
         normalizeProgressiveFieldOrder:(useHybrid || useSoftwareFallback) && isInterlacedFieldOrderTag(mainVideo),
         removeHdr10Plus:hdrClass==="hdr10plus_hdr10" || hdrClass==="dovi81_hdr10plus_hdr10" || hdrClass==="dovi7_hdr10plus_hdr10",
+        removeHdrVivid:hdrClass==="hdrvivid_hdr10",
         removeContentLight:(isHdr && !sourceHasContentLight) || stripOrphanStaticHdr,
         removeMasteringDisplay:stripOrphanStaticHdr,
         removeDoviMetadata:stripOrphanDovi
@@ -1136,7 +1146,16 @@ one('''        } else {
         if (!isUnknownColorValue(sdrSource.color_transfer)) cmdArgs.push("-color_trc", sdrSource.color_transfer);
         if (!isUnknownColorValue(sdrSource.color_space)) cmdArgs.push("-colorspace", sdrSource.color_space);
         if (!isUnknownColorValue(sdrSource.color_range)) cmdArgs.push("-color_range", sdrSource.color_range);
-      }''')
+      }
+      const targetColorMeta = isHdr
+        ? { color_primaries: "bt2020", color_transfer: isHlg ? "arib-std-b67" : "smpte2084", color_space: "bt2020nc", color_range: hdrClass === "dovi5_hdr10" ? "tv" : hdrSource?.color_range }
+        : hdrClass === "sdr" && sdrSource
+          ? sdrSource
+          : hdrClass === "untagged" && sdrSource
+            ? { color_range: sdrSource.color_range }
+            : {};
+      const av1MetaBsf = buildAv1MetadataBsfArg(targetColorMeta);
+      if (av1MetaBsf) cmdArgs.push("-bsf:v", av1MetaBsf);''')
 one('    const cmdArgs = ["-y", "-fflags", "+genpts+igndts"];', '    const cmdArgs = ["-y", "-xerror", "-fflags", "+genpts+igndts"];')
 one('''      cmdArgs.push(
         "-c:v", "av1_qsv",
@@ -1148,7 +1167,8 @@ one('''      cmdArgs.push(
         "-b_strategy", "1",
         "-g", "120"
       );''', '''      if (useSoftwareFallback) {
-        cmdArgs.push("-c:v", "libsvtav1", "-preset", "8", "-crf", "28", "-svtav1-params", "lp=4", "-dolbyvision", "0");
+        const svtAv1Params = isHdr ? buildSvtAv1HdrParams(hdrSource, "lp=4") : "lp=4";
+        cmdArgs.push("-c:v", "libsvtav1", "-preset", "8", "-crf", "28", "-svtav1-params", svtAv1Params, "-dolbyvision", "0");
       } else {
         cmdArgs.push(
           "-c:v", "av1_qsv",
@@ -1165,7 +1185,7 @@ one('''      cmdArgs.push(
 one('    // Stamp flow signature on all encoded and bloat-fallback files to prevent re-encode loops', '    // [STAGE:encode:end]\n    // Stamp flow signature on all encoded and bloat-fallback files to prevent re-encode loops')
 one('encoded_by=ArcAV1_QSV','encoded_by=ArcAV1_QSV_V15')
 one('cmdArgs.push("-metadata:g", "encoded_by=ArcAV1_QSV_V15");', 'cmdArgs.push("-metadata:g", forceStreamCopy ? "encoded_by=ArcAV1_SeekHeal_V15" : useSoftwareFallback ? "encoded_by=ArcAV1_SVTAV1_HDRFallback_V15" : "encoded_by=ArcAV1_QSV_V15");')
-one('      codec: expectedVideoCodec,\n', '      codec: expectedVideoCodec,\n      requireMarker: true,\n      hdr10: hdrClass === "hdr10" || hdrClass === "dovi81_hdr10" || hdrClass === "dovi7_hdr10" || hdrClass === "hdr10plus_hdr10" || hdrClass === "dovi81_hdr10plus_hdr10" || hdrClass === "dovi7_hdr10plus_hdr10" || hdrClass === "dovi5_hdr10",\n      optionalHdrStatic: hdrClass === "hdr10",\n      hlg: hdrClass === "hlg",\n      untagged: hdrClass === "untagged",\n      stripOrphanDovi,\n      stripOrphanStaticHdr,\n      sourceClass: hdrClass,\n      sourceHdr: hdrSource,\n      sdrSource,\n      sourceFrameScan: frameScan,\n      outputMarker: isBloat ? \"ArcAV1_SeekHeal_V15\" : softwareHdrFallback ? \"ArcAV1_SVTAV1_HDRFallback_V15\" : \"ArcAV1_QSV_V15\",\n')
+one('      codec: expectedVideoCodec,\n', '      codec: expectedVideoCodec,\n      requireMarker: true,\n      hdr10: hdrClass === "hdr10" || hdrClass === "dovi81_hdr10" || hdrClass === "dovi7_hdr10" || hdrClass === "hdr10plus_hdr10" || hdrClass === "hdrvivid_hdr10" || hdrClass === "dovi81_hdr10plus_hdr10" || hdrClass === "dovi7_hdr10plus_hdr10" || hdrClass === "dovi5_hdr10",\n      optionalHdrStatic: hdrClass === "hdr10",\n      hlg: hdrClass === "hlg",\n      untagged: hdrClass === "untagged",\n      stripOrphanDovi,\n      stripOrphanStaticHdr,\n      sourceClass: hdrClass,\n      sourceHdr: hdrSource,\n      sdrSource,\n      sourceFrameScan: frameScan,\n      outputMarker: isBloat ? \"ArcAV1_SeekHeal_V15\" : softwareHdrFallback ? \"ArcAV1_SVTAV1_HDRFallback_V15\" : \"ArcAV1_QSV_V15\",\n')
 one('      sourceFrameScan: frameScan,\n', '      sourceFrameScan: frameScan,\n      scanMode: frameScanMode,\n      sourceSquarePixels: infoSquarePixels,\n      updateWorker: args.updateWorker,\n      log,\n      assertOriginalUnchanged: assertOriginalUnchanged,\n      audioTimestampRepairIndices: Array.from(audioTimestampRepairs.keys()),\n      quarantineEntry: quarantinedCandidate,\n      candidateFramesSignature: effectiveCandidateFramesSignature,\n      progressPlan,\n')
 one('    const valResult = await validateOutput(ffprobeBin, inputPath, outputPath, {', '''    effectiveCandidateFramesSignature = buildCandidateFramesSignature(quarantinedCandidate ? quarantinedCandidate.marker === "ArcAV1_SeekHeal_V15" : isBloat);
     currentStageSignatures = (currentEncodeSignature && effectiveCandidateFramesSignature && currentDecodeSignature)
@@ -1501,6 +1521,8 @@ one('await precheckRetainedSourceAudio();', '''await precheckRetainedSourceAudio
     stripOrphanStaticHdr,
     hdrMasterOverride,
     hdrLightOverride,
+    svtHdrParams: isHdr ? buildSvtAv1HdrParams(hdrSource, "lp=4") : null,
+    av1MetaBsf: buildAv1MetadataBsfArg(isHdr ? { color_primaries: "bt2020", color_transfer: isHlg ? "arib-std-b67" : "smpte2084", color_space: "bt2020nc", color_range: hdrClass === "dovi5_hdr10" ? "tv" : hdrSource?.color_range } : hdrClass === "sdr" ? sdrSource : hdrClass === "untagged" ? { color_range: sdrSource?.color_range } : {}),
     color: {p: mainVideo.color_primaries, t: mainVideo.color_transfer, s: mainVideo.color_space, r: mainVideo.color_range},
     finalAudioIndices: finalAudioStreams.map(s => s.index),
     audioRepairs: Array.from(audioTimestampRepairs.entries()),
@@ -1512,7 +1534,7 @@ one('await precheckRetainedSourceAudio();', '''await precheckRetainedSourceAudio
     codeHash: STAGE_CODE_HASHES.candidate_frames,
     ffprobe: toolVersions.ffprobe,
     scanMode: frameScanMode,
-    hdr10: hdrClass === "hdr10" || hdrClass === "dovi81_hdr10" || hdrClass === "dovi7_hdr10" || hdrClass === "hdr10plus_hdr10" || hdrClass === "dovi81_hdr10plus_hdr10" || hdrClass === "dovi7_hdr10plus_hdr10" || hdrClass === "dovi5_hdr10",
+    hdr10: hdrClass === "hdr10" || hdrClass === "dovi81_hdr10" || hdrClass === "dovi7_hdr10" || hdrClass === "hdr10plus_hdr10" || hdrClass === "hdrvivid_hdr10" || hdrClass === "dovi81_hdr10plus_hdr10" || hdrClass === "dovi7_hdr10plus_hdr10" || hdrClass === "dovi5_hdr10",
     hlg: hdrClass === "hlg",
     untagged: hdrClass === "untagged",
     stripOrphanDovi,
@@ -1520,7 +1542,8 @@ one('await precheckRetainedSourceAudio();', '''await precheckRetainedSourceAudio
     isSeekHeal: Boolean(isSeekHeal),
     sourceFrames: frameScan?.frames || null,
     sourceDovi: frameScan?.dovi || 0,
-    sourceHdr10Plus: frameScan?.hdr10plus || 0
+    sourceHdr10Plus: frameScan?.hdr10plus || 0,
+    sourceHdrVivid: frameScan?.hdrVivid || 0
   }) : null;
   currentDecodeSignature = toolVersions ? hashJson({
     codeHash: STAGE_CODE_HASHES.decode,
