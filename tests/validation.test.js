@@ -376,6 +376,65 @@ test('measureStreamTimelinesBatch preserves single-target -select_streams and mi
   );
 });
 
+test('measureStreamTimelinesBatch allows DTS fallback for source video packets while keeping candidate and default strict',async()=>{
+  const {measureStreamTimelinesBatch}=require('../src/validation');
+  const source=await measureStreamTimelinesBatch(
+    'ffprobe',
+    'legacy.avi',
+    [{index:0,type:'video'}],
+    async(_bin,_argv,onLine)=>{
+      onLine('pts_time=N/A|dts_time=0.000|duration_time=0.040|pos=10');
+      onLine('pts_time=N/A|dts_time=0.040|duration_time=0.040|pos=20');
+      onLine('pts_time=0.080|dts_time=0.080|duration_time=0.040|pos=30');
+    },
+    undefined,
+    1,
+    'source'
+  );
+  const video=source.get(0);
+  assert.equal(video.first,0);
+  assert.ok(Math.abs(video.last-0.12)<1e-9);
+  assert.ok(Math.abs(video.duration-0.12)<1e-9);
+  assert.equal(video.packets,3);
+  assert.equal(video.missingPtsCount,2);
+  assert.equal(video.missingDtsCount,0);
+  assert.equal(video.missingTimestampCount,0);
+
+  await assert.rejects(
+    measureStreamTimelinesBatch(
+      'ffprobe',
+      'broken.avi',
+      [{index:0,type:'video'}],
+      async(_bin,_argv,onLine)=>{
+        onLine('pts_time=0.000|dts_time=0.000|duration_time=0.040|pos=10');
+        onLine('pts_time=N/A|dts_time=N/A|duration_time=0.040|pos=20');
+      },
+      undefined,
+      1,
+      'source'
+    ),
+    err=>err.validation?.outcome==='inconclusive'&&/video source stream 0 has 1 packets without a usable PTS or DTS \(first at packet 2\)/.test(err.message)
+  );
+
+  for (const role of ['candidate','file']) {
+    await assert.rejects(
+      measureStreamTimelinesBatch(
+        'ffprobe',
+        'strict.mkv',
+        [{index:0,type:'video'}],
+        async(_bin,_argv,onLine)=>{
+          onLine('pts_time=0.000|dts_time=0.000|duration_time=0.040|pos=10');
+          onLine('pts_time=N/A|dts_time=0.040|duration_time=0.040|pos=20');
+        },
+        undefined,
+        1,
+        role
+      ),
+      err=>err.validation?.outcome==='inconclusive'&&new RegExp(`video ${role} stream 0 has 1 packets without a usable PTS \\(first at packet 2\\)`).test(err.message)
+    );
+  }
+});
+
 test('proactive timestamp-isolated decode bypasses QSV and software null-mux decodes when matched DTS ties are verified',async()=>{
   const modes=[],o=options({candidatePacketTimestampsVerified:true,proactiveTimestampIsolated:true,runVideo:async mode=>{modes.push(mode);return '';}});
   await verifyCandidateDecodes(o);completeValidation(o.report);

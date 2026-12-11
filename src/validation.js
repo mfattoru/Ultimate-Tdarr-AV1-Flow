@@ -218,6 +218,8 @@ const verifyCandidateDecodes=async({report,canUseQsv=true,candidatePacketTimesta
     }
   });
 };
+/** Legacy source containers (e.g. AVI) may omit video packet PTS while keeping valid DTS. */
+const allowsDtsFallback = (type, role) => type === 'audio' || (type === 'video' && role === 'source');
 /** Measure video, audio, and subtitle packet timelines in a single container pass. */
 const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, onProgress, durationHint, role='file') => {
   if (!Array.isArray(targets) || targets.length === 0) return new Map();
@@ -359,7 +361,8 @@ const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, o
     }
     emitProgress(Number.isFinite(pts) ? pts : dts, position);
     if (state.ignoreEmptySubtitleMaxBytes > 0 && Number.isFinite(packetSize) && packetSize <= state.ignoreEmptySubtitleMaxBytes) return;
-    const timelineTime = state.type === 'audio' && !Number.isFinite(pts) ? dts : pts;
+    const allowDtsFallback = allowsDtsFallback(state.type, role);
+    const timelineTime = allowDtsFallback && !Number.isFinite(pts) ? dts : pts;
     if (!Number.isFinite(timelineTime)) { state.invalid++; return; }
     state.first = Math.min(state.first, timelineTime);
     state.last = Math.max(state.last, timelineTime + (Number.isFinite(duration) && duration > 0 ? duration : 0));
@@ -369,9 +372,10 @@ const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, o
   const results = new Map();
   for (const state of orderedStates) {
     if (state.invalid && state.type !== 'audio') {
+      const allowDtsFallback = allowsDtsFallback(state.type, role);
       const firstMissing = (state.missingTimestampPackets[0] ?? state.missingPtsPackets[0]);
       const packetText = firstMissing === undefined ? '' : ' (first at packet ' + (firstMissing + 1) + ')';
-      throw validationUnavailable(`${state.type} ${role} stream ${state.index} has ${state.invalid} packets without a usable ${state.type === 'audio' ? 'PTS or DTS' : 'PTS'}${packetText}`);
+      throw validationUnavailable(`${state.type} ${role} stream ${state.index} has ${state.invalid} packets without a usable ${allowDtsFallback ? 'PTS or DTS' : 'PTS'}${packetText}`);
     }
     if (state.count === 0 && state.type === 'subtitle') { results.set(state.index, { empty: true }); continue; }
     if (state.count === 0 && state.type === 'audio' && state.packetCount > 0) throw validationUnavailable(`audio ${role} stream ${state.index} has no packets with usable PTS or DTS`);
