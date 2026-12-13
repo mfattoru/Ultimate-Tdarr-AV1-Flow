@@ -462,9 +462,7 @@ test('V16.22 EBML corruption flagged by subtitle guard triggers Sonarr blocklist
   const fullPath = `${contentRoot}/${fileName}`;
   const mocks = {
     anime: createExtendedMock('sonarr', contentRoot, fileName, 91, {
-      seriesId: 91,
-      episodeId: 910,
-      episodeFileId: 9100,
+      episodeFiles: [{ id: 9100, seasonNumber: 1, path: fullPath, episodeIds: [910] }],
       history: [
         { id: 920, episodeId: 910, eventType: 'downloadFolderImported', downloadId: 'dl-ebml', sourceTitle: 'Corrupt.MKV.Release', date: '2026-12-13T10:00:00Z', data: { importedPath: fullPath } },
         { id: 919, episodeId: 910, eventType: 'grabbed', downloadId: 'dl-ebml', sourceTitle: 'Corrupt.MKV.Release', date: '2026-12-13T09:00:00Z', data: {} }

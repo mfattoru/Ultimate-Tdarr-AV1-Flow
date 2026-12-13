@@ -18,7 +18,7 @@ test('HDR size-floor retention guard runs before the source-video copy fallback'
  const qualityFloor=engine.indexOf('if (res.qualityFloor) {');
  const retainMatch=engine.slice(qualityFloor).match(/if\s*\(mustRetainOriginalAtQualityFloor\(hdrClass\)\)/);
  const retainGuard=retainMatch ? qualityFloor+retainMatch.index : -1;
- const remux=engine.indexOf('const remuxRes = await runFfmpeg(false, true);',qualityFloor);
+ const remux=engine.indexOf('let remuxRes = await runFfmpeg(false, true);',qualityFloor);
  assert.ok(qualityFloor>=0&&retainGuard>qualityFloor&&remux>retainGuard,'HDR retention policy must run inside the quality-floor path before remux');
  const guard=engine.slice(retainGuard,remux);
  assert.ok(guard.includes('cleanupChapters();'),'the early return must clean temporary chapter data');
@@ -239,7 +239,7 @@ test('flow normalizes out-of-order ASS tracks and validates preserved dynamic HD
  assert.ok(engine.includes('cmdArgs.push(`-metadata:s:s:${idx}`, `${tagKey}=${tagVal}`)'),'normalized ASS stream metadata must copy tags via -metadata:s:s without disabling attachment mimetype inheritance');
  assert.ok(engine.includes('const isStreamCopyFallback = expected.outputMarker === "ArcAV1_SeekHeal_V15"'),'engine must distinguish seek-heal stream-copy remuxes during HDR validation');
  assert.ok(engine.includes('validateHdr10(sourceHdrCopy, outputHdrCopy, {allowDynamicHdr: true})'),'stream-copy fallback must validate HDR metadata while preserving source dynamic HDR');
- assert.ok(engine.includes('forceStreamCopy ? "+genpts+igndts" : "+genpts"'),'normal encodes must preserve valid input DTS while stream-copy remuxes use +genpts+igndts');
+ assert.ok(engine.includes('(forceStreamCopy && !remuxSyntheticDts) ? "+genpts+igndts" : "+genpts"'),'normal encodes must preserve valid input DTS while stream-copy remuxes use +genpts+igndts unless remuxSyntheticDts is active');
 });
 
 test('Dolby Vision Profile 5 converts via libplacebo with Intel Vulkan override and Option 1A logs Level 6 fallback warnings',()=>{
