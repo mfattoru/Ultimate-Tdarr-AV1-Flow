@@ -44,6 +44,15 @@ function decodeFfprobeDataHex(hexDump,expectedHash) {
   }
   return new TextDecoder('utf-8',{fatal:true}).decode(data);
 }
+function isEmptyAssCueBody(cueBody) {
+  const text = String(cueBody || '');
+  let pos = -1;
+  for (let i = 0; i < 7; i++) {
+    pos = text.indexOf(',', pos + 1);
+    if (pos < 0) return false;
+  }
+  return text.slice(pos + 1).trim() === '';
+}
 function parseSubtitlePacketLine(line) {
   let rawData = null;
   const cleanLine = String(line || '').replace(/(?:^|\|)data=((?:\\n[0-9a-f]{8}:\s+(?:[0-9a-f]{2,4}\s+)+.*?)+\\n)(?=\||$)/i, (_, dump) => {
@@ -77,6 +86,9 @@ function parseSubtitlePacketLine(line) {
     const cueHash = 'SHA256:' + require('crypto').createHash('sha256').update(cueBody, 'utf8').digest('hex');
     Object.defineProperty(packet, 'cueHash', {value: cueHash});
     if (Number.isFinite(readOrder)) Object.defineProperty(packet, 'readOrder', {value: readOrder});
+    if ((packet.duration === null || packet.duration === 0) && isEmptyAssCueBody(cueBody)) {
+      Object.defineProperty(packet, 'isZeroDurationEmptyCue', {value: true});
+    }
   }
   return packet;
 }
@@ -159,26 +171,33 @@ function reconstructAssSubtitleFile(probed) {
 
 function validateCopiedSubtitlePackets(sourcePackets, outputPackets, globalShiftSeconds, maxRepairSeconds = 0.5) {
   if (!Array.isArray(sourcePackets) || !Array.isArray(outputPackets)) throw subtitleMeasurementUnavailable('ASS/SSA subtitle packet scan is unavailable');
-  if (sourcePackets.length !== outputPackets.length) throw new Error(`ASS/SSA subtitle packet count changed (${sourcePackets.length} source, ${outputPackets.length} output)`);
+  if (sourcePackets.length < outputPackets.length || (sourcePackets.length !== outputPackets.length && outputPackets.length === 0)) {
+    throw new Error(`ASS/SSA subtitle packet count changed (${sourcePackets.length} source, ${outputPackets.length} output)`);
+  }
   if (!Number.isFinite(globalShiftSeconds) || !Number.isFinite(maxRepairSeconds) || maxRepairSeconds < 0) throw subtitleMeasurementUnavailable('Invalid ASS/SSA subtitle timestamp comparison');
   if (sourcePackets.length === 0) return {packetCount:0,adjustedPackets:0,maxAdjustmentSeconds:0};
 
   let sourceHasBackwardPts = false;
   for (let index = 0; index < sourcePackets.length; index++) {
-    const source = sourcePackets[index], output = outputPackets[index];
+    const source = sourcePackets[index];
     if (!Number.isFinite(source.pts)) throw subtitleMeasurementUnavailable(`ASS/SSA source subtitle packet ${index} has missing or invalid PTS`);
-    if (!Number.isFinite(output.pts)) throw new Error(`ASS/SSA subtitle packet ${index} has missing or invalid PTS newly in candidate`);
-    if (!source.payloadHash || !output.payloadHash) throw subtitleMeasurementUnavailable(`ASS/SSA subtitle packet ${index} is missing its payload hash`);
+    if (!source.payloadHash) throw subtitleMeasurementUnavailable(`ASS/SSA subtitle packet ${index} is missing its payload hash`);
     if (source.dts !== null && !Number.isFinite(source.dts)) throw subtitleMeasurementUnavailable(`ASS/SSA source subtitle packet ${index} has missing or invalid DTS`);
     if (index > 0 && source.pts < sourcePackets[index - 1].pts) sourceHasBackwardPts = true;
+  }
+  for (let index = 0; index < outputPackets.length; index++) {
+    const output = outputPackets[index];
+    if (!Number.isFinite(output.pts)) throw new Error(`ASS/SSA subtitle packet ${index} has missing or invalid PTS newly in candidate`);
+    if (!output.payloadHash) throw subtitleMeasurementUnavailable(`ASS/SSA subtitle packet ${index} is missing its payload hash`);
   }
 
   let effectiveSourcePackets = sourcePackets;
   let reorderedPackets = 0;
   let matchedByCueHash = false;
   const cueKey = pkt => pkt.cueHash || pkt.payloadHash;
-  const arrivalHashMismatch = sourcePackets.some((pkt, idx) => pkt.payloadHash !== outputPackets[idx].payloadHash);
-  if (sourceHasBackwardPts && arrivalHashMismatch) {
+  const countMismatch = sourcePackets.length !== outputPackets.length;
+  const arrivalHashMismatch = countMismatch || sourcePackets.some((pkt, idx) => pkt.payloadHash !== outputPackets[idx].payloadHash);
+  if ((sourceHasBackwardPts && arrivalHashMismatch) || countMismatch) {
     const buckets = new Map();
     for (let idx = 0; idx < sourcePackets.length; idx++) {
       const pkt = sourcePackets[idx];
@@ -200,10 +219,15 @@ function validateCopiedSubtitlePackets(sourcePackets, outputPackets, globalShift
       entry.used = true;
       matched.push(entry);
     }
-    if (allMatched && matched.length === sourcePackets.length) {
+    const unmatchedOnlyZeroDurationEmpty = allMatched && Array.from(buckets.values()).every(
+      list => list.every(item => item.used || item.pkt.isZeroDurationEmptyCue === true)
+    );
+    if (allMatched && unmatchedOnlyZeroDurationEmpty) {
       effectiveSourcePackets = matched.map(entry => entry.pkt);
       reorderedPackets = matched.filter((entry, idx) => entry.idx !== idx).length;
       matchedByCueHash = true;
+    } else if (countMismatch) {
+      throw new Error(`ASS/SSA subtitle packet count changed (${sourcePackets.length} source, ${outputPackets.length} output)`);
     }
   }
 

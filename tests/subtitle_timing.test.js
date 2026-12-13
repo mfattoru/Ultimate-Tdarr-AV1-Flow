@@ -343,3 +343,43 @@ test('V16.20 filterSubtitleScanDiagnostics strips benign attached-image diagnost
  assert.equal(filterSubtitleScanDiagnostics('',withCover),'');
  assert.equal(filterSubtitleScanDiagnostics(null,withCover),'');
 });
+
+test('V16.22 validateCopiedSubtitlePackets allows zero-duration empty ASS spacer cues omitted after chronological reconstruction while rejecting missing text or positive-duration cues',()=>{
+ const {parseSubtitlePacketLine,validateCopiedSubtitlePackets}=require('../src/subtitle_timing');
+ const crypto=require('node:crypto');
+ const mkLine=(pts,dur,payload)=>{
+  const buf=Buffer.from(payload,'utf8');
+  const sha='SHA256:'+crypto.createHash('sha256').update(buf).digest('hex');
+  const pairs=[];
+  for(let i=0;i<buf.length;i+=2)pairs.push(buf.subarray(i,i+2).toString('hex'));
+  const compact=`\\n00000000: ${pairs.join(' ')}  text\\n`;
+  return parseSubtitlePacketLine(`pts_time=${pts}|dts_time=${pts}|duration_time=${dur}|pos=0|data=${compact}|data_hash=${sha}`);
+ };
+ const source=[
+  mkLine('0.500','1.000','1,0,Default,,0,0,0,,First line'),
+  mkLine('5.000','2.000','2,0,Default,,0,0,0,,Sign at 5s'),
+  mkLine('1.860','1.640','3,0,Default,,0,0,0,,Line at 1.86s'),
+  mkLine('1404.960','N/A','4,5,Default,,0,0,0,,')
+ ];
+ const output=[
+  mkLine('0.500','1.000','1,0,Default,,0,0,0,,First line'),
+  mkLine('1.860','1.640','2,0,Default,,0,0,0,,Line at 1.86s'),
+  mkLine('5.000','2.000','3,0,Default,,0,0,0,,Sign at 5s')
+ ];
+ const ok=validateCopiedSubtitlePackets(source,output,0,0.5);
+ assert.equal(ok.packetCount,3);
+
+ // Omitting a zero-duration cue that has actual dialogue text must still reject
+ const nonEmptyZeroDur=[
+  ...source.slice(0,3),
+  mkLine('1404.960','0','4,5,Default,,0,0,0,,Actual dialogue')
+ ];
+ assert.throws(()=>validateCopiedSubtitlePackets(nonEmptyZeroDur,output,0,0.5),/packet count changed/);
+
+ // Omitting a positive-duration empty cue must still reject
+ const positiveDurEmpty=[
+  ...source.slice(0,3),
+  mkLine('1404.960','1.000','4,5,Default,,0,0,0,,')
+ ];
+ assert.throws(()=>validateCopiedSubtitlePackets(positiveDurEmpty,output,0,0.5),/packet count changed/);
+});

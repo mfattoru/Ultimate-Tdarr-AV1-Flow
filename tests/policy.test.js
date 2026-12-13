@@ -2248,3 +2248,77 @@ if(args.includes('-show_packets')){
   fs.rmSync(tempDir,{recursive:true,force:true});
  }
 });
+
+test('V16.22 isKnownVideoCorruptionDiagnostic classifies Matroska EBML header/number corruption',()=>{
+ assert.equal(
+  p.testIsKnownVideoCorruptionDiagnostic('[matroska,webm @ 0x5559f2c114c0] 0x00 at pos 2866228784 (0xaad72e30) invalid as first byte of an EBML number'),
+  true
+ );
+ assert.equal(
+  p.testIsKnownVideoCorruptionDiagnostic('[matroska,webm @ 0x5559f2c114c0] EBML header parsing failed'),
+  true
+ );
+ assert.equal(
+  p.testIsKnownVideoCorruptionDiagnostic('[matroska,webm @ 0x5559f2c114c0] Read error at pos. 1234: Input/output error'),
+  false
+ );
+});
+
+test('V16.22 verifySampledPrefixTimestampsWithBestEffort recovers MP4 ctts prefix ordering via best_effort_timestamp_time',async()=>{
+ assert.equal(typeof p.testVerifySampledPrefixTimestampsWithBestEffort,'function');
+ const os=require('node:os');
+ const tempDir=fs.mkdtempSync(path.join(os.tmpdir(),'tdarr-ctts-prefix-'));
+ try {
+  const statePath=path.join(tempDir,'state.json');
+  const scriptPath=path.join(tempDir,'fake-ffprobe.sh');
+  const dummy=path.join(tempDir,'source.mp4');
+  fs.writeFileSync(dummy,'dummy');
+  fs.writeFileSync(scriptPath,`#!/usr/bin/env node
+const fs=require('node:fs');
+const state=JSON.parse(fs.readFileSync(${JSON.stringify(statePath)},'utf8'));
+for(const line of state.frames) process.stdout.write(line+'\\n');
+`,{mode:0o755});
+  // Exact London Has Fallen frame 0..11 pattern: raw pts_time steps backward on frames 3 & 5, best_effort_timestamp_time is monotonic
+  const londonFrames=[
+   'frame|pts_time=0.000000|best_effort_timestamp_time=0.000000',
+   'frame|pts_time=0.041708|best_effort_timestamp_time=0.041708',
+   'frame|pts_time=0.083417|best_effort_timestamp_time=0.083417',
+   'frame|pts_time=0.062542|best_effort_timestamp_time=0.125125',
+   'frame|pts_time=0.166833|best_effort_timestamp_time=0.166833',
+   'frame|pts_time=0.104250|best_effort_timestamp_time=0.208542',
+   'frame|pts_time=0.250250|best_effort_timestamp_time=0.250250',
+   'frame|pts_time=0.291958|best_effort_timestamp_time=0.291958',
+   'frame|pts_time=0.333667|best_effort_timestamp_time=0.333667',
+   'frame|pts_time=0.375375|best_effort_timestamp_time=0.375375',
+   'frame|pts_time=0.417083|best_effort_timestamp_time=0.417083',
+   'frame|pts_time=0.583917|best_effort_timestamp_time=0.583917'
+  ];
+  fs.writeFileSync(statePath,JSON.stringify({frames:londonFrames}));
+  const sampledSource={
+   frames:12,
+   scanMode:'sampled',
+   timestamps:[0.000000,0.041708,0.062542,0.083417,0.104250,0.166833,0.250250,0.291958,0.333667,0.375375,0.417083,0.583917]
+  };
+  const cleanOutput={
+   frames:12,
+   scanMode:'sampled',
+   timestamps:[0.000,0.042,0.083,0.125,0.167,0.209,0.250,0.292,0.334,0.375,0.417,0.584]
+  };
+  const recovered=await p.testVerifySampledPrefixTimestampsWithBestEffort(scriptPath,dummy,0,sampledSource,cleanOutput,4);
+  assert.equal(recovered,true);
+
+  // Genuine timing drift in candidate must still reject
+  const driftedOutput={...cleanOutput,timestamps:[0.000,0.042,0.083,0.125,0.280,0.209,0.250,0.292,0.334,0.375,0.417,0.584]};
+  await assert.rejects(()=>p.testVerifySampledPrefixTimestampsWithBestEffort(scriptPath,dummy,0,sampledSource,driftedOutput,4),/timestamp/i);
+
+  // Without an actual pts_time vs best_effort_timestamp_time ctts discrepancy, recovery must NOT suppress a mismatch
+  const cleanSourceFrames=londonFrames.map((_,i)=>{
+   const t=sampledSource.timestamps[i].toFixed(6);
+   return `frame|pts_time=${t}|best_effort_timestamp_time=${t}`;
+  });
+  fs.writeFileSync(statePath,JSON.stringify({frames:cleanSourceFrames}));
+  assert.equal(await p.testVerifySampledPrefixTimestampsWithBestEffort(scriptPath,dummy,0,sampledSource,cleanOutput,4),false);
+ } finally {
+  fs.rmSync(tempDir,{recursive:true,force:true});
+ }
+});

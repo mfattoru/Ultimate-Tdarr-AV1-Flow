@@ -75,6 +75,7 @@ const engineExports = {
   testBuildAv1MetadataBsfArg: 'buildAv1MetadataBsfArg',
   testIsHdrVividSignal: 'isHdrVividSignal',
   testIsKnownVideoCorruptionDiagnostic: 'isKnownVideoCorruptionDiagnostic',
+  testVerifySampledPrefixTimestampsWithBestEffort: 'verifySampledPrefixTimestampsWithBestEffort',
   testValidate: 'validateOutput',
   releaseForTest: 'releaseCapacity'
 };

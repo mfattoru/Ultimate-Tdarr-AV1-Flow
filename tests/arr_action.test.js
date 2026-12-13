@@ -455,3 +455,35 @@ test('non-corruption paths never query history, blocklist, or delete Arr files',
   assert.equal(candUser.arr_corruption_delete_status, 'not_applicable');
   assert.equal(mocks.movie.calls.length, 0);
 });
+
+test('V16.22 EBML corruption flagged by subtitle guard triggers Sonarr blocklist and search while generic subtitle errors skip Arr', { skip: !envConfigReady }, async () => {
+  const contentRoot = '/media/anime/Ace of Diamond/Season 1';
+  const fileName = 'Ace of Diamond (2013) - S01E58.mkv';
+  const fullPath = `${contentRoot}/${fileName}`;
+  const mocks = {
+    anime: createExtendedMock('sonarr', contentRoot, fileName, 91, {
+      seriesId: 91,
+      episodeId: 910,
+      episodeFileId: 9100,
+      history: [
+        { id: 920, episodeId: 910, eventType: 'downloadFolderImported', downloadId: 'dl-ebml', sourceTitle: 'Corrupt.MKV.Release', date: '2026-12-13T10:00:00Z', data: { importedPath: fullPath } },
+        { id: 919, episodeId: 910, eventType: 'grabbed', downloadId: 'dl-ebml', sourceTitle: 'Corrupt.MKV.Release', date: '2026-12-13T09:00:00Z', data: {} }
+      ]
+    }),
+    tv: startMock('sonarr', '/media/tv/Other', fileName, 92),
+    movie: startMock('radarr', '/media/movies/Other', fileName, 93)
+  };
+  const nonCorrupt = await invoke(fullPath, '[Subtitle guard] Could not verify source subtitle packet timing: missing PTS; original retained.', testEnvironment(mocks), mocks);
+  assert.equal(nonCorrupt.arr_corruption_search_status, 'not_applicable');
+  assert.equal(mocks.anime.calls.length, 0);
+
+  const ebmlCorrupt = await invoke(fullPath, '[Source media corruption] [Subtitle guard] Could not verify source subtitle packet timing: Subtitle packet scan emitted diagnostics: [matroska,webm @ 0x555] 0x00 at pos 2866228784 (0xaad72e30) invalid as first byte of an EBML number; original retained.', testEnvironment(mocks), mocks);
+  assert.equal(ebmlCorrupt.arr_corruption_blocklist_status, 'blocklisted');
+  assert.equal(ebmlCorrupt.arr_corruption_delete_status, 'deleted');
+  assert.equal(ebmlCorrupt.arr_corruption_search_status, 'requested');
+  assert.deepEqual(mocks.anime.calls.filter(c => c.method !== 'GET').map(c => `${c.method} ${c.path}`), [
+    'POST /api/v3/history/failed/919',
+    'DELETE /api/v3/episodefile/9100',
+    'POST /api/v3/command'
+  ]);
+});

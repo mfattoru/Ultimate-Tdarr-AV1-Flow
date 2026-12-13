@@ -1,6 +1,6 @@
 // QSV ICQ is global across resolution and HDR class; larger values produce lower quality.
 const DEFAULT_ICQ = 22;
-const VIDEO_BITSTREAM_CORRUPTION_RE = /invalid nal unit(?: size| type)|error splitting the input into nal units|missing picture in access unit|corrupt decoded frame|invalid data found when processing input|invalid bitstream|corrupt packet|packet corrupt|invalid obu|error parsing obu|invalid frame marker|invalid sync code|could not find ref with poc|concealing \d+.*(?:dc|ac|mv) errors|error while decoding mb \d+ \d+|top block unavailable for requested intra mode|premature end of file|truncated (?:packet|frame)|unexpected end of file/i;
+const VIDEO_BITSTREAM_CORRUPTION_RE = /invalid nal unit(?: size| type)|error splitting the input into nal units|missing picture in access unit|corrupt decoded frame|invalid data found when processing input|invalid bitstream|corrupt packet|packet corrupt|invalid obu|error parsing obu|invalid frame marker|invalid sync code|could not find ref with poc|concealing \d+.*(?:dc|ac|mv) errors|error while decoding mb \d+ \d+|top block unavailable for requested intra mode|invalid as first byte of an ebml number|ebml header parsing failed|premature end of file|truncated (?:packet|frame)|unexpected end of file/i;
 const AUDIO_BITSTREAM_CORRUPTION_RE = /invalid data found when processing input|invalid bitstream|corrupt (?:input )?packet|packet corrupt|crc mismatch|frame crc mismatch|header missing|invalid frame size|invalid packet|input buffer exhausted|premature end of file|truncated (?:packet|frame)|unexpected end of file/i;
 const isKnownVideoCorruptionDiagnostic = text => !isVerificationInfrastructureDiagnostic(text) && VIDEO_BITSTREAM_CORRUPTION_RE.test(String(text || ''));
 const isKnownAudioCorruptionDiagnostic = text => !isVerificationInfrastructureDiagnostic(text) && AUDIO_BITSTREAM_CORRUPTION_RE.test(String(text || ''));
@@ -1718,6 +1718,49 @@ const hasVerifiedCandidateFrameTimestamps = (sourceScan, outputScan) => {
   } catch (_) {
     return false;
   }
+};
+const verifySampledPrefixTimestampsWithBestEffort = async (ffprobe, sourceFile, sourceVideoIndex, sourceFrameScan, outputFrameScan, mismatchIndex) => {
+  if (sourceFrameScan?.scanMode !== 'sampled') return false;
+  if (!Number.isSafeInteger(mismatchIndex) || mismatchIndex < 0 || mismatchIndex >= 120) return false;
+  if (!Array.isArray(sourceFrameScan?.timestamps) || !Array.isArray(outputFrameScan?.timestamps)) return false;
+  const prefixCount = Math.min(sourceFrameScan.timestamps.length, Math.max(mismatchIndex + 24, 32));
+  if (prefixCount < 2) return false;
+  const argv = [
+    '-v', 'error', '-select_streams', String(sourceVideoIndex),
+    '-read_intervals', `%+#${prefixCount}`,
+    '-show_frames', '-show_entries', 'frame=pts_time,best_effort_timestamp_time',
+    '-of', 'compact=p=0:nk=0', sourceFile
+  ];
+  const bestEffort = [];
+  const rawPts = [];
+  await runTimelineProcess(ffprobe, argv, line => {
+    const text = String(line || '');
+    const beRaw = readCompactLineField(text, 'best_effort_timestamp_time');
+    const ptsRaw = readCompactLineField(text, 'pts_time');
+    if (beRaw === undefined && ptsRaw === undefined) return;
+    const beVal = beRaw !== undefined && beRaw !== 'N/A' && beRaw !== '' ? Number(beRaw) : NaN;
+    const ptsVal = ptsRaw !== undefined && ptsRaw !== 'N/A' && ptsRaw !== '' ? Number(ptsRaw) : NaN;
+    bestEffort.push(beVal);
+    rawPts.push(ptsVal);
+  });
+  if (bestEffort.length < mismatchIndex + 1 || bestEffort.length > sourceFrameScan.timestamps.length) return false;
+  if (bestEffort.some(t => !Number.isFinite(t))) return false;
+  let hasCttsDiscrepancy = false;
+  for (let i = 0; i < bestEffort.length; i++) {
+    if (Number.isFinite(rawPts[i]) && Math.abs(rawPts[i] - bestEffort[i]) > 0.002) {
+      hasCttsDiscrepancy = true;
+      break;
+    }
+    if (i > 0 && Number.isFinite(rawPts[i]) && Number.isFinite(rawPts[i - 1]) && rawPts[i] < rawPts[i - 1]) {
+      hasCttsDiscrepancy = true;
+      break;
+    }
+  }
+  if (!hasCttsDiscrepancy) return false;
+  const patchedTimestamps = sourceFrameScan.timestamps.slice();
+  for (let i = 0; i < bestEffort.length; i++) patchedTimestamps[i] = bestEffort[i];
+  compareVideoTimestamps({ ...sourceFrameScan, timestamps: patchedTimestamps }, outputFrameScan);
+  return true;
 };
 
 const validateHlg = (source, output) => {

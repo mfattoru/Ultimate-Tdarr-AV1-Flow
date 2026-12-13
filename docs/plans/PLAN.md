@@ -1121,3 +1121,20 @@ Replace the single monolithic engine hash (`__PRECHECK_ENGINE_HASH__`) and candi
 ## Verification
 - Registered all 7 new top-level `src/policy.js` declarations in `scripts/stage_signatures.py`.
 - Added unit/contract tests in `tests/policy.test.js`, `tests/validation.test.js`, `tests/flow.test.js`, and `tests/flow_test_runtime.js`; rebuilt `flow.json` via `python3 scripts/build.py`; verified `npm test` and `npm run test:coverage`.
+
+---
+
+# V16.22 Execution Plan — Production Failure Remediation (7 Fixes, TDD)
+
+## Change Categorization
+- **In-Place Bug Fixes & Non-Breaking Validation/Policy Enhancements:**
+  1. **EBML Container Corruption Classification (`src/policy.js`, `src/arr_action.js`, `scripts/build.py`):** Recognize `invalid as first byte of an ebml number` and `ebml header parsing failed` in `VIDEO_BITSTREAM_CORRUPTION_RE` / `arr_action.js` and prefix `[Subtitle guard]` source corruption errors with `[Source media corruption]` so damaged Matroska files trigger Arr blocklist/replacement.
+  2. **FFmpeg `-map_metadata` / `-map_chapters` Ordering (`scripts/build.py`):** Emit `-map_metadata 0 -map_chapters 1` after all `-i` inputs (including reconstructed `normalizedAssPaths` inputs) to prevent FFmpeg exit 234 input-option misapplication.
+  3. **Zero-Duration Empty ASS Spacer Tolerance (`src/subtitle_timing.js`):** Allow `validateCopiedSubtitlePackets` to pass when `outputPackets.length < sourcePackets.length` solely due to zero-duration empty ASS cues moved to `extradata` during chronological reconstruction, while still rejecting any omitted cue with text or positive duration.
+  4. **Candidate Audio Decode DTS-HD MA XLL Tolerance (`src/validation.js`):** Add `isKnownNonFatalAudioDecodeDiagnostic` so exit-0 `[dca] Read past end of XLL band data` diagnostics on candidate audio decodes match source precheck tolerance.
+  5. **MP4 `ctts` Sampled Prefix Timestamp Recovery (`src/policy.js`, `scripts/build.py`):** Add `verifySampledPrefixTimestampsWithBestEffort` to cross-check prefix timestamp mismatches (`mismatchIndex < 120`) in `sampled` mode against decoded `best_effort_timestamp_time` when a raw `pts_time` vs `best_effort_timestamp_time` discrepancy is confirmed.
+  6. **Seek-Heal Synthetic Monotonic DTS Retry (`scripts/build.py`):** Add `remuxSyntheticDts` retry (`-fflags +genpts` without `+igndts` + `-bsf:v setts=dts=N:pts=PTS`) when Seek-Heal `-c:v copy` hits `Non-monotonic DTS`.
+  7. **Automatic SVT-AV1 Fallback on `av1_qsv` Non-Monotonic DTS (`scripts/build.py`):** Fall back to Software SVT-AV1 CRF 28 when `av1_qsv` fails with a `Non-monotonic DTS` mux error.
+
+## Verification
+- Write failing TDD unit/contract tests in `tests/policy.test.js`, `tests/arr_action.test.js`, `tests/subtitle_timing.test.js`, `tests/validation.test.js`, and `tests/flow.test.js`, then implement Fixes 1–7, rebuild `flow.json`, and verify `make check`.

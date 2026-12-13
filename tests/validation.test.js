@@ -532,3 +532,26 @@ test('V16.21 validateVideoPacketDts allows bounded MP4->MKV initial DTS derivati
     e=>e.validation?.outcome==='inconclusive'&&e.validation.code==='video_packet_dts_unverified'
   );
 });
+
+test('V16.22 verifyCandidateDecodes accepts exit-0 DTS-HD MA XLL diagnostic and still rejects errors or non-zero exits',async()=>{
+  const dcaWarn='[dca @ 0x561b67f74580] Read past end of XLL band data';
+  const passOpts=options({
+    audioTracks:[[1,1]],
+    runAudio:async()=>`${dcaWarn}\nLast message repeated 2 times`
+  });
+  await verifyCandidateDecodes(passOpts);
+  completeValidation(passOpts.report);
+  assert.equal(passOpts.report.outcome,'passed');
+
+  const mixedOpts=options({
+    audioTracks:[[1,1]],
+    runAudio:async()=>`${dcaWarn}\n[dca @ 0x561b67f74580] Unexpected packet error`
+  });
+  await assert.rejects(verifyCandidateDecodes(mixedOpts),e=>e.validation?.outcome==='inconclusive');
+
+  const nonZeroOpts=options({
+    audioTracks:[[1,1]],
+    runAudio:async()=>{throw failure(dcaWarn,{diagnostic:dcaWarn,exitCode:1});}
+  });
+  await assert.rejects(verifyCandidateDecodes(nonZeroOpts),e=>e.validation?.outcome==='inconclusive');
+});

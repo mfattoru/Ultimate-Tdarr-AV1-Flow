@@ -56,11 +56,12 @@ const validationDecodeInfrastructure=error=>{
   const failure=error?.processFailure;
   return !!(failure?.timedOut || failure?.signal || failure?.infrastructure || error?.code || error instanceof SyntaxError || isVerificationInfrastructureDiagnostic(failure?.diagnostic || validationDetail(error)));
 };
-const isKnownNonFatalTrueHdDiagnostic=text=>{
+const isKnownNonFatalAudioDecodeDiagnostic=text=>{
   const lines=String(text || '').split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
   let sawWarning=false,previousWasWarning=false;
   for(const line of lines){
-    if(/^\[truehd @ 0x[0-9a-f]+\] quant_step_size larger than huff_lsbs$/i.test(line)){
+    if(/^\[truehd @ 0x[0-9a-f]+\] quant_step_size larger than huff_lsbs$/i.test(line)
+        || /^\[dca @ 0x[0-9a-f]+\] Read past end of XLL band data$/i.test(line)){
       sawWarning=true;previousWasWarning=true;
     } else if(previousWasWarning && /^Last message repeated [1-9]\d* times?$/i.test(line)){
       previousWasWarning=false;
@@ -68,6 +69,7 @@ const isKnownNonFatalTrueHdDiagnostic=text=>{
   }
   return sawWarning;
 };
+const isKnownNonFatalTrueHdDiagnostic=isKnownNonFatalAudioDecodeDiagnostic;
 const isBenignQsvInitLine=line=>/^libva info:/i.test(line) || /^(?:d?river)\(\) returns 0$/i.test(line);
 const isBenignQsvInitializationDiagnostic=text=>{
   const lines=String(text || '').split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
@@ -205,12 +207,12 @@ const verifyCandidateDecodes=async({report,canUseQsv=true,candidatePacketTimesta
   if(!audioTracks.length)return;
   await validationStage(report,'audio_decode',async()=>{
     const outputIndices=audioTracks.map(([,index])=>index);
-    try {await clean(()=>runAudio(outputIndices),isKnownNonFatalTrueHdDiagnostic);return;}
+    try {await clean(()=>runAudio(outputIndices),isKnownNonFatalAudioDecodeDiagnostic);return;}
     catch(batchError){
       if(audioTracks.length===1)await failDecode('audio',[{sourceIndex:audioTracks[0][0],error:batchError}]);
       const errors=[];
       for(const [sourceIndex,outputIndex] of audioTracks){
-        try {await clean(()=>runAudio([outputIndex]),isKnownNonFatalTrueHdDiagnostic);}
+        try {await clean(()=>runAudio([outputIndex]),isKnownNonFatalAudioDecodeDiagnostic);}
         catch(error){errors.push({sourceIndex,error});}
       }
       if(errors.length)await failDecode('audio',errors);

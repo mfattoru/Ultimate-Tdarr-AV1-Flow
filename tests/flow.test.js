@@ -336,3 +336,25 @@ test('V16.21 engine wires SVT-AV1 HDR params, av1_metadata BSF, HDR Vivid route,
  assert.ok(engine.includes('validateVideoPacketDts(a,b,{isSeekHeal})'),'verifyVideoTimeline must pass isSeekHeal to validateVideoPacketDts');
  assert.ok(engine.includes('seekHealDtsSlack'),'candidatePacketTimestampsVerified must handle bounded seek-heal derived DTS');
 });
+
+test('V16.22 engine fixes subtitle EBML classification, map_metadata input ordering, MP4 ctts prefix recovery, seek-heal synthetic DTS, and QSV Non-monotonic DTS SVT-AV1 fallback',()=>{
+ // Fix 1: [Subtitle guard] tags known EBML/corruption errors with [Source media corruption]
+ assert.ok(engine.includes('isKnownVideoCorruptionDiagnostic(detail)') && engine.includes('[Source media corruption]'),'subtitle guard must classify known corruption for Arr');
+
+ // Fix 2: -map_metadata / -map_chapters must be emitted after all -i inputs (including normalizedAssPaths)
+ const runFfmpegBlock=engine.slice(engine.indexOf('const runFfmpeg ='),engine.indexOf('const cleanupChapters ='));
+ const assInputIdx=runFfmpegBlock.indexOf('normalizedAssInputIndex.set(');
+ const mapMetaIdx=runFfmpegBlock.indexOf('"-map_metadata"');
+ assert.ok(assInputIdx>=0 && mapMetaIdx>assInputIdx,'-map_metadata / -map_chapters must appear after normalized ASS -i inputs');
+
+ // Fix 5: validateOutput calls verifySampledPrefixTimestampsWithBestEffort on sampled prefix timestamp mismatch
+ assert.ok(engine.includes('verifySampledPrefixTimestampsWithBestEffort('),'validateOutput must handle MP4 ctts sampled prefix timestamp recovery');
+
+ // Fix 6: Seek-heal retries with synthetic monotonic DTS (without +igndts) on Non-monotonic DTS
+ assert.ok(runFfmpegBlock.includes('remuxSyntheticDts'),'runFfmpeg must support remuxSyntheticDts mode');
+ assert.ok(runFfmpegBlock.includes('setts=dts=N:pts=PTS'),'remuxSyntheticDts must apply setts=dts=N:pts=PTS');
+ assert.ok(engine.includes('runFfmpeg(false, true, false, true)'),'seek-heal fallback must retry with remuxSyntheticDts on Non-monotonic DTS');
+
+ // Fix 7: QSV Non-monotonic DTS mux error triggers SVT-AV1 software fallback
+ assert.ok(engine.includes('Software SVT-AV1 Fallback (QSV Non-monotonic DTS avoidance)'),'QSV Non-monotonic DTS error must fall back to SVT-AV1');
+});

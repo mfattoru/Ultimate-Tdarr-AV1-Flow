@@ -45,6 +45,9 @@ one('''    // Video Mapping & Encoding / Stream-Copy Arguments
 one('''    if (doCopyVideo) {
       cmdArgs.push("-c:v", "copy");''', '''    if (doCopyVideo) {
       cmdArgs.push("-c:v", "copy");
+      if (forceStreamCopy && remuxSyntheticDts) {
+        cmdArgs.push("-bsf:v", "setts=dts=N:pts=PTS");
+      }
       if (missingSourceSar && infoSquarePixels && Number.isSafeInteger(Number(mainVideo.width)) && Number(mainVideo.width) > 0 && Number.isSafeInteger(Number(mainVideo.height)) && Number(mainVideo.height) > 0) {
         cmdArgs.push("-aspect:v:0", `${mainVideo.width}:${mainVideo.height}`);
       }''')
@@ -837,7 +840,20 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
     if(typeof expected.assertOriginalUnchanged==='function')expected.assertOriginalUnchanged();
     reportWorkerProgress(expected.updateWorker,{percentage:candidateFrameRange.end,fps:0,status:"Validation: output frame scan complete"});
     if (outputFrameScan.colorInfo.conflict) throw Error("Output frame color signaling conflicts with the stream");
-    if (expected.sourceFrameScan) compareVideoTimestamps(expected.sourceFrameScan,outputFrameScan);
+    if (expected.sourceFrameScan) {
+      try {
+        compareVideoTimestamps(expected.sourceFrameScan,outputFrameScan);
+      } catch (tsErr) {
+        const tsMatch = String(tsErr?.message || tsErr).match(/^Video presentation timestamp differs at frame (\\d+)/i);
+        const mismatchIdx = tsMatch ? Number(tsMatch[1]) : -1;
+        let recoveredPrefix = false;
+        if (expected.sourceFrameScan.scanMode === "sampled" && Number.isSafeInteger(mismatchIdx) && mismatchIdx >= 0 && mismatchIdx < 120) {
+          recoveredPrefix = await verifySampledPrefixTimestampsWithBestEffort(ffprobeBin, sourcePath, expected.sourceVideoIndex ?? 0, expected.sourceFrameScan, outputFrameScan, mismatchIdx);
+        }
+        if (!recoveredPrefix) throw tsErr;
+        if (typeof expected.log === "function") expected.log(`[Validation frames] Verified source prefix timestamps via decoded best_effort_timestamp_time (MP4 ctts offset at frame ${mismatchIdx}).`);
+      }
+    }
   }
   if (expected.hdr10) {
     if (!expected.sourceHdr) throw new Error("HDR10 source metadata missing");
@@ -1100,7 +1116,7 @@ one('''  if (!isAlreadyAV1 && isHdr) {
 one('    cmdArgs.push("-i", inputPath);', '    if (hdrMasterOverride && !forceStreamCopy) cmdArgs.push("-mastering_display", hdrMasterOverride);\n    if (hdrLightOverride && !forceStreamCopy) cmdArgs.push("-content_light", hdrLightOverride);\n    if (useHybrid && !forceStreamCopy) cmdArgs.push("-threads", String(getDecodeThreadCount()));\n    cmdArgs.push("-i", inputPath);\n    if (is12Bit && !forceStreamCopy) cmdArgs.push("-sws_dither", "ed");')
 one('    if (useHybrid && !forceStreamCopy) cmdArgs.push("-threads", String(getDecodeThreadCount()));', '    if ((useHybrid || useSoftwareFallback) && !forceStreamCopy) cmdArgs.push("-threads", String(getDecodeThreadCount()));')
 one('pipelineMode = "Full QSV Hardware (Native 10-bit GPU Decode + Pass-Through VPP + GPU AV1 Encode)";', 'pipelineMode = "Full QSV Hardware (Native 10-bit GPU Decode + Direct QSV + GPU AV1 Encode)";')
-one('const runFfmpeg = (useHybrid = false, forceStreamCopy = false, useIcqOnly = false) => {', 'const runFfmpeg = (useHybrid = false, forceStreamCopy = false, useSoftwareFallback = false) => {')
+one('const runFfmpeg = (useHybrid = false, forceStreamCopy = false, useIcqOnly = false) => {', 'const runFfmpeg = (useHybrid = false, forceStreamCopy = false, useSoftwareFallback = false, remuxSyntheticDts = false) => {')
 one('''    if (!doCopyVideo) {
       // Both Full Hardware and Hybrid modes require VAAPI->QSV device context for av1_qsv encoder''', '''    if (!doCopyVideo && !useSoftwareFallback) {
       // Both Full Hardware and Hybrid modes require VAAPI->QSV device context for av1_qsv encoder''')
@@ -1227,6 +1243,18 @@ e=e[:a]+'''  log(`[Arc AV1] Processing ${inputPath} using ${qualityLabel} ${qual
       pipelineMode = `Hybrid (CPU Decode + Arc QSV AV1 Encode)`;
       if (reachedLimit(result)) { log(`[Size guard] ${qualityLabel} ${q} encode hit the source-size cap.`); return {ok:true,size:sourceBytes,ffmpeg:result}; }
     }
+    const qsvNonMonotonicDts = /\\[vost#[^\\]]*av1_qsv[^\\]]*\\][^\\n]*Non-monotonic DTS/i.test(String(result.stderr || "")) || (/av1_qsv/i.test(String(result.stderr || "")) && /Non-monotonic DTS/i.test(String(result.stderr || "")));
+    if (result.status !== 0 && !softwareHdrFallback && qsvNonMonotonicDts) {
+      log(`[Arc AV1] QSV AV1 encode hit Non-monotonic DTS mux error; falling back to Software SVT-AV1 CRF 28.`);
+      softwareHdrFallback = true;
+      quality = 28;
+      qualityLabel = "SVT-AV1 CRF";
+      pipelineMode = "Software SVT-AV1 Fallback (QSV Non-monotonic DTS avoidance)";
+      if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
+      reportWorkerProgress(args.updateWorker,{percentage:progressPlan.encode.start,fps:0,status:"Retrying: Software SVT-AV1 CRF 28",resetProgress:true});
+      result = await runFfmpeg(false, false, true);
+      if (reachedLimit(result)) { log(`[Size guard] ${qualityLabel} ${q} encode hit the source-size cap.`); return {ok:true,size:sourceBytes,ffmpeg:result}; }
+    }
     if (result.status !== 0 || !fs.existsSync(outputPath)) return {ok:false, ffmpeg:result};
     const size = fs.statSync(outputPath).size;
     log(`[Arc AV1] ${qualityLabel} ${q} produced ${size} bytes; source ${sourceBytes} bytes.`);
@@ -1340,7 +1368,8 @@ one('  const cleanBase =', '''  // Styled Matroska subtitles can depend on attac
     } catch(error) {
       const detail=String(error?.message || error);
       const reason=detail.startsWith('[Subtitle guard]')?detail:`[Subtitle guard] Could not verify source subtitle packet timing: ${detail}`;
-      args.variables.user.failure_reason=`${reason}; original retained.`;
+      const sourceCorruption=!isVerificationInfrastructureDiagnostic(detail) && isKnownVideoCorruptionDiagnostic(detail);
+      args.variables.user.failure_reason=sourceCorruption ? `[Source media corruption] ${reason}; original retained.` : `${reason}; original retained.`;
       log(args.variables.user.failure_reason);
       return {outputFileObj:args.inputFileObj,outputNumber:2,variables:args.variables};
     }
@@ -1398,11 +1427,11 @@ one('    return spawnSync(ffmpegBin, cmdArgs, { encoding: "utf8", maxBuffer: 50 
       ? {VK_ICD_FILENAMES:INTEL_VULKAN_ICD,VK_DRIVER_FILES:INTEL_VULKAN_ICD}
       : undefined;
     return runLimitedFfmpeg({command:"prlimit",argv:[`--fsize=${useUnlimitedRlimit ? "unlimited" : `${processSizeLimit}:unlimited`}`, "--", ffmpegBin, ...cmdArgs],durationSec,updateWorker:args.updateWorker,workerDetails,progressStart,progressEnd,capacity:processCapacity,env:ffmpegEnv});''')
-one('    const cmdArgs = ["-y", "-xerror", "-fflags", "+genpts+igndts"];', '    const cmdArgs = ["-y", "-xerror", "-progress", "pipe:1", "-nostats", "-fflags", forceStreamCopy ? "+genpts+igndts" : "+genpts"];')
+one('    const cmdArgs = ["-y", "-xerror", "-fflags", "+genpts+igndts"];', '    const cmdArgs = ["-y", "-xerror", "-progress", "pipe:1", "-nostats", "-fflags", (forceStreamCopy && !remuxSyntheticDts) ? "+genpts+igndts" : "+genpts"];')
 one('''    if (hasClampedChapters && clampedMetaPath) {
       cmdArgs.push("-i", clampedMetaPath, "-map_metadata", "0", "-map_chapters", "1");
     }''', '''    if (hasClampedChapters && clampedMetaPath) {
-      cmdArgs.push("-i", clampedMetaPath, "-map_metadata", "0", "-map_chapters", "1");
+      cmdArgs.push("-i", clampedMetaPath);
     }
     normalizedAssInputIndex.clear();
     if (normalizedAssPaths.size > 0) {
@@ -1415,6 +1444,9 @@ one('''    if (hasClampedChapters && clampedMetaPath) {
         cmdArgs.push("-i", normPath);
         normalizedAssInputIndex.set(streamIndex, nextAssInputIdx++);
       }
+    }
+    if (hasClampedChapters && clampedMetaPath) {
+      cmdArgs.push("-map_metadata", "0", "-map_chapters", "1");
     }''')
 one('    const errReason = errTail\n      ? `FFmpeg exit ${res.status}: ${errTail}`', '    const errReason = res.error\n      ? `Unable to start the size-limited encoder: ${res.error.message || res.error}`\n      : errTail\n      ? `FFmpeg exit ${res.status}: ${errTail}`')
 one('  if (res.status !== 0 || !fs.existsSync(outputPath)) {', '''  if (res.qualityFloor) {
@@ -1432,7 +1464,12 @@ one('  if (res.status !== 0 || !fs.existsSync(outputPath)) {', '''  if (res.qual
     }
     log(`[Size guard] No smaller output at ${qualityLabel} ${attempt.quality}; trying a source-video stream-copy remux with seek healing.`);
     try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) {}
-    const remuxRes = await runFfmpeg(false, true);
+    let remuxRes = await runFfmpeg(false, true);
+    if (remuxRes.status !== 0 && /Non-monotonic DTS/i.test(String(remuxRes.stderr || ""))) {
+      log(`[Size guard] Seek-healing remux hit Non-monotonic DTS; retrying with monotonic synthetic DTS (PTS preserved).`);
+      try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) {}
+      remuxRes = await runFfmpeg(false, true, false, true);
+    }
     cleanupChapters();
     if (remuxRes.status !== 0 || !fs.existsSync(outputPath)) {
       try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) {}
