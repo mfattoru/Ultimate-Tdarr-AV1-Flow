@@ -1205,3 +1205,23 @@ Replace the single monolithic engine hash (`__PRECHECK_ENGINE_HASH__`) and candi
 1. **Red Phase:** Add `--test-coverage-branches=95` to `scripts/run-coverage.js` and run `npm run test:coverage` to confirm gate fails at 82.59%.
 2. **Green Phase:** Inspect uncovered `BRDA` lines per module and add unit tests across the 10 `tests/*.test.js` files until overall branch coverage reaches >=95% (targeting ~95%+ per module).
 3. **Verify:** Run `make check` (`build`, `test:coverage` with 100% lines / 100% functions / 95%+ branches, `git diff --check`).
+
+---
+
+# V15 PQ HDR Fallback & FFmpeg 7 QSV Decode Fallback Plan
+
+## Change Categorization
+- **In-Place Behavioral Enhancements (Non-Breaking):**
+  1. **PQ/BT.2020 HDR10 Routing Without MediaInfo `HDR_Format`** (`src/policy.js` `determineHdrRoute`): Mirror the existing HLG fallback so `smpte2084` + `bt2020` + `bt2020nc` with empty structured `infoText` routes to `'hdr10'` when MediaInfo `transfer_characteristics` (or `transfer_characteristics_Original`) confirms `PQ`/`smpte2084`, while rejecting conflicting `HDR_Format` or missing transfer tags.
+  2. **FFmpeg 7+ QSV Decode Failure Detection** (`scripts/build.py` `decodeFailure`): Expand `decodeFailure` regex to match `video_get_buffer:`, `get_buffer() failed`, `Decoding error`, and `Error processing packet in decoder` so QSV hardware decode failures trigger Hybrid CPU-decode fallback.
+
+## Files Affected
+- [`src/policy.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/policy.js): Update `determineHdrRoute` PQ fallback gate.
+- [`scripts/build.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build.py): Update `decodeFailure` regex in the monolithic engine template.
+- [`tests/policy.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/policy.test.js) & [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js): Add TDD tests for PQ HDR10 fallback and FFmpeg 7 QSV decode fallback matching.
+- [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json): Rebuild deterministically via `make check`.
+
+## Step-by-Step Execution Path (TDD)
+1. **Red Phase:** Add failing unit tests in `tests/policy.test.js` and `tests/flow.test.js`; run `node --test tests/policy.test.js tests/flow.test.js`.
+2. **Green Phase:** Update `src/policy.js` and `scripts/build.py`.
+3. **Verify:** Run `make check` (`python3 scripts/build.py`, `npm run test:coverage`, `git diff --check`).

@@ -365,3 +365,16 @@ test('V16.23 engine propagates verified MP4 ctts frames flag, verifies source de
  assert.ok(engine.includes('candidateFrameTimestampsVerified'),'validateOutput must preserve verified frame timestamp state after verifySampledPrefixTimestampsWithBestEffort');
  assert.ok(engine.includes('const effectiveQ = softwareHdrFallback ? quality : q;'),'SVT-AV1 fallback logging must use effectiveQ (CRF 28) instead of stale q');
 });
+
+test('V16.24 engine matches FFmpeg 7 QSV decode errors for Hybrid CPU-decode fallback',()=>{
+ const m=engine.match(/const decodeFailure = (\/.*\/[a-z]*)\.test\(/);
+ assert.ok(m,'engine must define decodeFailure regex');
+ const decodeFailureRe=eval(m[1]);
+ assert.equal(decodeFailureRe.test('[hevc_qsv @ 0x55c3c1d09340] video_get_buffer: image parameters invalid'),true);
+ assert.equal(decodeFailureRe.test('[hevc_qsv @ 0x55c3c1d09340] get_buffer() failed'),true);
+ assert.equal(decodeFailureRe.test('[vist#0:0/hevc @ 0x55c3c16b50c0] [dec:hevc_qsv @ 0x55c3c141cd40] Decoding error: Invalid argument'),true);
+ assert.equal(decodeFailureRe.test('[vist#0:0/hevc @ 0x55c3c16b50c0] [dec:hevc_qsv @ 0x55c3c141cd40] Error processing packet in decoder: Invalid argument'),true);
+ assert.equal(decodeFailureRe.test('Error while decoding stream #0:0'),true);
+ assert.equal(decodeFailureRe.test('Error submitting packet to decoder'),true);
+ assert.equal(decodeFailureRe.test('[vost#0:0/av1_qsv @ 0x1] [enc:av1_qsv @ 0x2] Could not open encoder before EOF'),false);
+});

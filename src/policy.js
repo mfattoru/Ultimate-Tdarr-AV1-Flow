@@ -395,7 +395,10 @@ const determineHdrRoute = (video, info, scan) => {
     if (/hlg/i.test(infoText) || (!infoText.trim() && ['hlg','aribstdb67'].includes(mediaInfoTransfer))) return 'hlg';
   }
   if (!isVerifiedHdrColorRange(video, info, true)) throw Error('HDR color range is not verified');
-  if (video.color_transfer==='smpte2084' && video.color_primaries==='bt2020' && video.color_space==='bt2020nc' && /hdr10|2086/i.test(infoText)) return 'hdr10';
+  if (video.color_transfer==='smpte2084' && video.color_primaries==='bt2020' && video.color_space==='bt2020nc') {
+    const mediaInfoTransfer=normalizeColorToken(info?.transfer_characteristics ?? info?.transfer_characteristics_Original);
+    if (/hdr10|2086/i.test(infoText) || (!infoText.trim() && ['pq','smptest2084','smpte2084'].includes(mediaInfoTransfer))) return 'hdr10';
+  }
   throw Error('HDR color signaling is unsupported or ambiguous');
 };
 

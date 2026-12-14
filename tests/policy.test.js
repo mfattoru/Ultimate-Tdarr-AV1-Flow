@@ -1214,6 +1214,16 @@ test('Category B: native HLG routes cleanly via MediaInfo transfer_characteristi
  assert.throws(()=>p.testHdrRoute(hlgVideo,{HDR_Format:'SMPTE ST 2086',transfer_characteristics:'HLG',colour_primaries:'BT.2020',matrix_coefficients:'BT.2020 non-constant',colour_range:'Limited'},hlgScan),/unsupported or ambiguous/i);
 });
 
+test('PQ/BT.2020 without HDR_Format routes to hdr10 via MediaInfo transfer_characteristics while rejecting conflicting or missing transfer',()=>{
+ const pqVideo={codec_name:'av1',color_transfer:'smpte2084',color_primaries:'bt2020',color_space:'bt2020nc',color_range:'tv',side_data_list:[]};
+ const pqScan={frames:24,interlaced:0,dovi:0,hdr10plus:0,otherDynamic:0,staticInfo:{mastering:null,light:null,conflict:false},colorInfo:{conflict:false,observed:{color_transfer:'smpte2084',color_primaries:'bt2020',color_space:'bt2020nc',color_range:'tv'}}};
+ assert.equal(p.testHdrRoute(pqVideo,{transfer_characteristics:'PQ',colour_primaries:'BT.2020',matrix_coefficients:'BT.2020 non-constant',colour_range:'Limited'},pqScan),'hdr10');
+ assert.equal(p.testHdrRoute(pqVideo,{HDR_Format:'',HDR_Format_Compatibility:'None',transfer_characteristics:'PQ',colour_primaries:'BT.2020',matrix_coefficients:'BT.2020 non-constant',colour_range:'Limited'},pqScan),'hdr10');
+ assert.equal(p.testHdrRoute(pqVideo,{transfer_characteristics_Original:'smpte2084',colour_primaries:'BT.2020',matrix_coefficients:'BT.2020 non-constant',colour_range:'Limited'},pqScan),'hdr10');
+ assert.throws(()=>p.testHdrRoute(pqVideo,{HDR_Format:'HLG',transfer_characteristics:'PQ',colour_primaries:'BT.2020',matrix_coefficients:'BT.2020 non-constant',colour_range:'Limited'},pqScan),/unsupported or ambiguous/i);
+ assert.throws(()=>p.testHdrRoute(pqVideo,{colour_primaries:'BT.2020',matrix_coefficients:'BT.2020 non-constant',colour_range:'Limited'},pqScan),/unsupported or ambiguous/i);
+});
+
 test('Category C: verified full-range pc HDR10 and HDR10+ routes succeed and hdr10plus_hdr10 strips absent or 0,0 CLL cleanly',async()=>{
  assert.equal(typeof p.testIsVerifiedHdrColorRange,'function');
  assert.equal(p.testIsVerifiedHdrColorRange({color_range:'tv'},{},false),true);

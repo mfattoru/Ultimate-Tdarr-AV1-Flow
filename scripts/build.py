@@ -1246,7 +1246,7 @@ e=e[:a]+'''  log(`[Arc AV1] Processing ${inputPath} using ${qualityLabel} ${qual
     if (result.error) return {ok:false, ffmpeg:result};
     const reachedLimit = r => fs.existsSync(outputPath) && fs.statSync(outputPath).size >= sourceBytes && (r.signal === 'SIGXFSZ' || !!r.capacityError || /file too large/i.test(String(r.stderr || '')));
     if (reachedLimit(result)) { log(`[Size guard] ${qualityLabel} ${q} encode hit the source-size cap.`); return {ok:true,size:sourceBytes,ffmpeg:result}; }
-    const decodeFailure = /error while decoding|failed to decode|decoder[^\\n]*(?:error|failed)|error submitting packet to decoder|failed to get (?:a )?frame/i.test(String(result.stderr || ""));
+    const decodeFailure = /error while decoding|decoding error|failed to decode|decoder[^\\n]*(?:error|failed)|error (?:submitting|processing) packet (?:to|in) decoder|failed to get (?:a )?frame|get_buffer\\(\\) failed|video_get_buffer:/i.test(String(result.stderr || ""));
     if (result.status !== 0 && !needsProactiveHybrid && !softwareHdrFallback && decodeFailure) {
       log(`[Arc AV1] Full GPU decode failed at ICQ ${q}: ${extractFfmpegError(result.stderr)}. Trying CPU decode with Arc encode.`);
       if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
