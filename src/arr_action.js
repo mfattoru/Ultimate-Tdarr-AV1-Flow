@@ -184,7 +184,9 @@ module.exports = async args => {
     if (ambiguous || !matchedFile) {
       user.arr_corruption_blocklist_status = 'no_history';
       user.arr_corruption_delete_status = deleteCorruptEnabled ? 'skipped_no_file_id' : 'disabled';
-      log(`[ARR Notifier] Matched multiple files named '${sourceName}' in ${target.label}; skipping automatic blocklist and deletion.`);
+      log(ambiguous
+        ? `[ARR Notifier] Matched multiple files named '${sourceName}' in ${target.label}; skipping automatic blocklist and deletion.`
+        : `[ARR Notifier] No matching file record named '${sourceName}' in ${target.label}; skipping automatic blocklist and deletion.`);
       return false;
     }
     const historyRes = await request('GET', historyUrl, target.apiKey);
@@ -305,6 +307,13 @@ module.exports = async args => {
         return {outputFileObj:args.inputFileObj,outputNumber:1,variables:args.variables};
       }
       const selection=selectUniqueMatchedFile(episodeFiles.data,sourceName,normalizedFullPath);
+      if(!selection.matched){
+        user.arr_corruption_search_status='file_unmatched';
+        user.arr_corruption_blocklist_status='file_unmatched';
+        user.arr_corruption_delete_status=deleteCorruptEnabled?'skipped_no_blocklist':'disabled';
+        log(`[ARR Notifier] Matched Sonarr series '${matchedTitle}' but could not match exact file '${sourceName}'; no search was sent.`);
+        return {outputFileObj:args.inputFileObj,outputNumber:1,variables:args.variables};
+      }
       const matching=selection.allMatches;
       let ids=[...new Set(matching.flatMap(item=>Array.isArray(item.episodeIds)?item.episodeIds:Array.isArray(item.episodes)?item.episodes.map(episode=>episode?.id):[]).map(Number).filter(id=>Number.isSafeInteger(id)&&id>0))];
       if(!ids.length){

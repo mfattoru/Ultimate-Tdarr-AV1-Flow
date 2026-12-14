@@ -2003,6 +2003,119 @@ if(args.includes('-show_packets')){
  }
 });
 
+test('V16.24 inspectVideoFrames retries full sequential scan when sampled seek hits open-GOP POC error, while still rejecting genuine corruption and infrastructure errors',async()=>{
+ const os=require('node:os');
+ const tempDir=fs.mkdtempSync(path.join(os.tmpdir(),'v1624-opengop-fallback-'));
+ try {
+  const dummy=path.join(tempDir,'open-gop.mkv');
+  fs.writeFileSync(dummy,'x'.repeat(2048));
+  const pktLines=[
+   'pts_time=0.000000|dts_time=0.000000|pos=100',
+   'pts_time=0.041708|dts_time=0.041708|pos=200',
+   'pts_time=0.083417|dts_time=0.083417|pos=300',
+   'pts_time=0.125125|dts_time=0.125125|pos=400',
+   'pts_time=0.166833|dts_time=0.166833|pos=500'
+  ].join('\n')+'\n';
+  const frameLines=Array.from({length:5},(_,i)=>'frame|best_effort_timestamp_time='+(i*(1001/24000)).toFixed(6)+'|pkt_pos='+(100+i*100)+'|interlaced_frame=0|color_range=tv|color_space=bt709|color_primaries=bt709|color_transfer=bt709').join('\n')+'\n';
+
+  const wrapProbe=(body)=> {
+   const jsPath=path.join(tempDir,`probe-${Math.random().toString(16).slice(2)}.js`);
+   fs.writeFileSync(jsPath,body);
+   return `#!/bin/sh\nexec env -u NODE_V8_COVERAGE ${JSON.stringify(process.execPath)} ${JSON.stringify(jsPath)} "$@"\n`;
+  };
+
+  // 1. Open-GOP seek error on sampled -read_intervals recovers on full sequential scan
+  const recoverInvocations=path.join(tempDir,'recover.log');
+  const recoverProbe=path.join(tempDir,'recover-ffprobe.sh');
+  fs.writeFileSync(recoverProbe,wrapProbe(`
+const fs=require('node:fs');
+const args=process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(recoverInvocations)},JSON.stringify(args)+'\\n');
+if(args.includes('-show_packets')){
+  process.stdout.write(${JSON.stringify(pktLines)});
+} else if(args.includes('-show_frames')&&args.includes('-read_intervals')){
+  process.stderr.write('[hevc @ 0x558042fe6bc0] Could not find ref with POC 281\\n[hevc @ 0x558042fe6bc0] Error constructing the frame RPS.\\n');
+  process.stdout.write('frame|best_effort_timestamp_time=0.000000|pkt_pos=100|interlaced_frame=0|color_range=tv|color_space=bt709|color_primaries=bt709|color_transfer=bt709\\n');
+} else if(args.includes('-show_frames')){
+  process.stdout.write(${JSON.stringify(frameLines)});
+}`),{mode:0o755});
+  const fallbackEvents=[];
+  const scan=await p.testScanFrames(recoverProbe,dummy,0,{
+   scanMode:'sampled',
+   staticMetadata:true,
+   timestamps:true,
+   failFast:true,
+   scanRole:'source',
+   expectedDuration:40,
+   expectedFrames:5,
+   expectedColor:{color_range:'tv',color_space:'bt709',color_primaries:'bt709',color_transfer:'bt709'},
+   onFallback:err=>fallbackEvents.push(String(err?.message||err))
+  });
+  assert.equal(fallbackEvents.length,1,'onFallback must fire once on sampled seek recovery');
+  assert.notEqual(scan.scanMode,'sampled','recovered scan must report non-sampled mode');
+  assert.equal(scan.frames,5);
+  assert.deepEqual(scan.timestamps,[0,0.041708,0.083417,0.125125,0.166833]);
+  const recoverCalls=fs.readFileSync(recoverInvocations,'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(recoverCalls.length,3,'must invoke packet scan, sampled frame scan, then full sequential frame scan');
+  assert.ok(recoverCalls[0].includes('-show_packets'));
+  assert.ok(recoverCalls[1].includes('-show_frames')&&recoverCalls[1].includes('-read_intervals'));
+  assert.ok(recoverCalls[2].includes('-show_frames')&&!recoverCalls[2].includes('-read_intervals'));
+
+  // 2. Genuine corruption present in full sequential scan still fails after 3 invocations (no infinite recursion)
+  const corruptInvocations=path.join(tempDir,'corrupt.log');
+  const corruptProbe=path.join(tempDir,'corrupt-ffprobe.sh');
+  fs.writeFileSync(corruptProbe,wrapProbe(`
+const fs=require('node:fs');
+const args=process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(corruptInvocations)},JSON.stringify(args)+'\\n');
+if(args.includes('-show_packets')){
+  process.stdout.write(${JSON.stringify(pktLines)});
+} else if(args.includes('-show_frames')){
+  process.stderr.write('[hevc @ 0x558042fe6bc0] Could not find ref with POC 281\\n');
+  process.stdout.write('frame|best_effort_timestamp_time=0.000000|pkt_pos=100|interlaced_frame=0|color_range=tv|color_space=bt709|color_primaries=bt709|color_transfer=bt709\\n');
+}`),{mode:0o755});
+  await assert.rejects(()=>p.testScanFrames(corruptProbe,dummy,0,{
+   scanMode:'sampled',
+   staticMetadata:true,
+   timestamps:true,
+   failFast:true,
+   scanRole:'source',
+   expectedDuration:40,
+   expectedFrames:5,
+   expectedColor:{color_range:'tv',color_space:'bt709',color_primaries:'bt709',color_transfer:'bt709'}
+  }),/\[Source media corruption\]/);
+  const corruptCalls=fs.readFileSync(corruptInvocations,'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(corruptCalls.length,3,'genuine corruption must retry once in full mode and then reject');
+
+  // 3. Infrastructure error in sampled frame scan must NOT retry full scan
+  const infraInvocations=path.join(tempDir,'infra.log');
+  const infraProbe=path.join(tempDir,'infra-ffprobe.sh');
+  fs.writeFileSync(infraProbe,wrapProbe(`
+const fs=require('node:fs');
+const args=process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(infraInvocations)},JSON.stringify(args)+'\\n');
+if(args.includes('-show_packets')){
+  process.stdout.write(${JSON.stringify(pktLines)});
+} else if(args.includes('-show_frames')){
+  process.stderr.write('Error while decoding stream #0:0: Cannot allocate memory\\n');
+  process.exit(1);
+}`),{mode:0o755});
+  await assert.rejects(()=>p.testScanFrames(infraProbe,dummy,0,{
+   scanMode:'sampled',
+   staticMetadata:true,
+   timestamps:true,
+   failFast:true,
+   scanRole:'source',
+   expectedDuration:40,
+   expectedFrames:5
+  }),/Frame scanner could not complete/);
+  const infraCalls=fs.readFileSync(infraInvocations,'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(infraCalls.length,2,'infrastructure failure must not trigger full-scan retry');
+ } finally {
+  fs.rmSync(tempDir,{recursive:true,force:true});
+ }
+});
+
 test('V16.22 validateOutput backfills HDR10 metadata from non-conflicting frame staticInfo when stream header omits it',async()=>{
  const os=require('node:os');
  const tempDir=fs.mkdtempSync(path.join(os.tmpdir(),'v1622-hdr10-backfill-'));

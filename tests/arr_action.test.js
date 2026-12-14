@@ -485,3 +485,33 @@ test('V16.22 EBML corruption flagged by subtitle guard triggers Sonarr blocklist
     'POST /api/v3/command'
   ]);
 });
+
+test('nested library path matching a different Sonarr series with zero matching episode files never sends EpisodeSearch for the wrong show', { skip: !envConfigReady }, async () => {
+  const wrongShowRoot = '/mnt/media/tv/The Umbrella Academy';
+  const nestedPath = '/mnt/media/tv/The Umbrella Academy/Season 2/data/media/tv/The Walking Dead/Season 3/The Walking Dead - S03E04 - Killer Within Bluray-1080p.mkv';
+  const tvBase = createExtendedMock('sonarr', wrongShowRoot, 'The Umbrella Academy - S02E01.mkv', 82, {
+    episodeFiles: [
+      { id: 8201, seasonNumber: 2, path: `${wrongShowRoot}/Season 2/The Umbrella Academy - S02E01.mkv`, episodeIds: [82001] }
+    ]
+  });
+  const tvMock = {
+    ...tvBase,
+    respond(req) {
+      if (req.method === 'GET' && req.path.startsWith('/api/v3/episode?')) {
+        return { status: 200, data: [{ id: 82004, seasonNumber: 3, episodeNumber: 4 }] };
+      }
+      return tvBase.respond(req);
+    }
+  };
+  const mocks = {
+    anime: startMock('sonarr', '/mnt/media/anime/Other', 'Other.mkv', 81),
+    tv: tvMock,
+    movie: startMock('radarr', '/mnt/media/movies/Other', 'Other.mkv', 83)
+  };
+  const user = await invoke(nestedPath, '[Source media corruption] [hevc @ 0x558042fe6bc0] Could not find ref with POC 281', testEnvironment(mocks), mocks);
+  assert.equal(user.arr_corruption_search_status, 'file_unmatched');
+  assert.equal(user.arr_corruption_blocklist_status, 'file_unmatched');
+  assert.equal(mocks.tv.calls.some(c => c.method !== 'GET'), false, 'must not POST command/blocklist or DELETE when episodefile does not match');
+  assert.equal(mocks.anime.calls.length, 0);
+  assert.equal(mocks.movie.calls.length, 0);
+});

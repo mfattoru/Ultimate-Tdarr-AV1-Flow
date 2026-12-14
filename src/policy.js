@@ -709,37 +709,51 @@ const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
   }
   const readIntervals=scanMode==='sampled'?buildSampledReadIntervals(effectiveDuration):null;
   const argv=buildFrameScanArguments(file,index,options.threads ?? getDecodeThreadCount(),readIntervals);
+  const isSampledSeekRetryableError=err=>{
+    if(scanMode!=='sampled')return false;
+    const detail=String(err?.processFailure?.diagnostic || err?.message || err || '');
+    if(isVerificationInfrastructureDiagnostic(detail) || err?.validation?.code==='measurement_unavailable' || err?.code || err?.processFailure?.infrastructure || err?.processFailure?.timedOut)return false;
+    return isKnownVideoCorruptionDiagnostic(detail) || Boolean(err?.processFailure && err.processFailure.status!==0 && err.processFailure.status!==null);
+  };
   let scannerDiagnostics='';
-  await runTimelineProcess(ffprobe, argv, line=>{
-    recordHdrFrame(line,scan);
-    failOnKnownFrameMismatch();
-    const text=String(line);
-    const posRaw=readCompactLineField(text,'pkt_pos');
-    const position=posRaw!==undefined&&posRaw!=='N/A'&&posRaw!==''?Number(posRaw):NaN;
-    if(Number.isFinite(position)&&position>=0){lastPacketPosition=Math.max(lastPacketPosition,position);hasPacketPosition=true;}
-    let timestamp=NaN;
-    if(scan.timestamps){
-      if(scan.timestamps.length)timestamp=scan.timestamps[scan.timestamps.length-1];
-    }else{
-      const tsRaw=readCompactLineField(text,'best_effort_timestamp_time');
-      timestamp=tsRaw!==undefined&&tsRaw!=='N/A'&&tsRaw!==''?Number(tsRaw):NaN;
-    }
-    if(Number.isFinite(timestamp))lastTimestamp=Math.max(lastTimestamp,timestamp);
-    const now=Date.now();
-    if (scan.frames===1 || scan.frames%256===0 || now-lastProgressAt>=1000) { update(false); lastProgressAt=now; }
-  }, null, (diagnostic,streaming=false)=>{
-    scannerDiagnostics=String(diagnostic || '');
-    if(streaming && options.failFast && isVerificationInfrastructureDiagnostic(scannerDiagnostics))
-      throw validationUnavailable(`Frame scanner could not complete: ${scannerDiagnostics.trim().slice(-800)}`);
-    if(streaming && options.failFast && isKnownVideoCorruptionDiagnostic(scannerDiagnostics)) {
+  try {
+    await runTimelineProcess(ffprobe, argv, line=>{
+      recordHdrFrame(line,scan);
+      failOnKnownFrameMismatch();
+      const text=String(line);
+      const posRaw=readCompactLineField(text,'pkt_pos');
+      const position=posRaw!==undefined&&posRaw!=='N/A'&&posRaw!==''?Number(posRaw):NaN;
+      if(Number.isFinite(position)&&position>=0){lastPacketPosition=Math.max(lastPacketPosition,position);hasPacketPosition=true;}
+      let timestamp=NaN;
+      if(scan.timestamps){
+        if(scan.timestamps.length)timestamp=scan.timestamps[scan.timestamps.length-1];
+      }else{
+        const tsRaw=readCompactLineField(text,'best_effort_timestamp_time');
+        timestamp=tsRaw!==undefined&&tsRaw!=='N/A'&&tsRaw!==''?Number(tsRaw):NaN;
+      }
+      if(Number.isFinite(timestamp))lastTimestamp=Math.max(lastTimestamp,timestamp);
+      const now=Date.now();
+      if (scan.frames===1 || scan.frames%256===0 || now-lastProgressAt>=1000) { update(false); lastProgressAt=now; }
+    }, null, (diagnostic,streaming=false)=>{
+      scannerDiagnostics=String(diagnostic || '');
+      if(streaming && options.failFast && isVerificationInfrastructureDiagnostic(scannerDiagnostics))
+        throw validationUnavailable(`Frame scanner could not complete: ${scannerDiagnostics.trim().slice(-800)}`);
+      if(streaming && options.failFast && isKnownVideoCorruptionDiagnostic(scannerDiagnostics)) {
+        const prefix=options.scanRole==='source'?'[Source media corruption]':'[Candidate validation]';
+        throw Error(`${prefix} ${scannerDiagnostics.trim().slice(-800)}`);
+      }
+    });
+    if(isVerificationInfrastructureDiagnostic(scannerDiagnostics))throw validationUnavailable(`Frame scanner could not complete: ${scannerDiagnostics.trim().slice(-800)}`);
+    if (isKnownVideoCorruptionDiagnostic(scannerDiagnostics)) {
       const prefix=options.scanRole==='source'?'[Source media corruption]':'[Candidate validation]';
       throw Error(`${prefix} ${scannerDiagnostics.trim().slice(-800)}`);
     }
-  });
-  if(isVerificationInfrastructureDiagnostic(scannerDiagnostics))throw validationUnavailable(`Frame scanner could not complete: ${scannerDiagnostics.trim().slice(-800)}`);
-  if (isKnownVideoCorruptionDiagnostic(scannerDiagnostics)) {
-    const prefix=options.scanRole==='source'?'[Source media corruption]':'[Candidate validation]';
-    throw Error(`${prefix} ${scannerDiagnostics.trim().slice(-800)}`);
+  } catch(scanErr) {
+    if(isSampledSeekRetryableError(scanErr)){
+      if(typeof options.onFallback==='function'){try{options.onFallback(scanErr);}catch(_){}}
+      return await inspectVideoFrames(ffprobe,file,index,{...options,scanMode:'full'});
+    }
+    throw scanErr;
   }
   if (!scan.frames) throw validationUnavailable('Decoded frame metadata unavailable');
   if (scan.staticInfo?.introSplice && !scan.staticInfo.conflict) {
