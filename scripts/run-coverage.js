@@ -20,8 +20,8 @@ const argumentsForNode = [
   '--test-coverage-include=src/source_identity.js',
   '--test-coverage-include=src/subtitle_timing.js',
   '--test-coverage-include=src/validation.js',
-  '--test-coverage-lines=90',
-  '--test-coverage-functions=90',
+  '--test-coverage-lines=100',
+  '--test-coverage-functions=100',
   ...tests
 ];
 

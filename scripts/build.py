@@ -197,7 +197,16 @@ one("  const a=await measureStreamTimeline(ffprobe,source,sourceIndex,'video');\
     b=await measureStreamTimeline(ffprobe,output,outputIndex,'video',outputProgress,durationHints?.output,'candidate');
   });''')
 one('''  const tolerance=Math.max(0.5,a.duration*0.005);''', '''  const isSeekHeal=durationHints?.isSeekHeal===true;
-  validateVideoPacketDts(a,b,{isSeekHeal});
+  let verifiedDecodeTieSlack=0;
+  const excessEqualDts=(b.outputDtsNonIncreasingCount||0)-(a.outputDtsNonIncreasingCount+(a.subMsDtsSteps||0));
+  if(!isSeekHeal && durationHints?.strictCandidateFrames===true && (b.outputDtsBackwardCount||0)<=(a.outputDtsBackwardCount||0) && b.missingDtsCount<=a.missingDtsCount && excessEqualDts>0 && excessEqualDts<=4 && Array.isArray(b.equalDtsTimes) && b.equalDtsTimes.length>0){
+    verifiedDecodeTieSlack=await verifySourceDecodeTimestampTies(ffprobe,source,sourceIndex,b.equalDtsTimes,runTimelineProcess);
+    if(verifiedDecodeTieSlack>0 && typeof durationHints?.log==='function'){
+      durationHints.log(`[Video packets] Verified ${verifiedDecodeTieSlack} candidate equal-DTS tie(s) against source decoder best_effort_timestamp_time.`);
+    }
+  }
+  if(verifiedDecodeTieSlack>0)validateVideoPacketDts(a,b,{isSeekHeal,verifiedDecodeTieSlack});
+  else validateVideoPacketDts(a,b,{isSeekHeal});
   if(typeof durationHints?.log==='function')durationHints.log(`[Video packets] Non-increasing DTS transitions: source ${a.outputDtsNonIncreasingCount}, candidate ${b.outputDtsNonIncreasingCount}; missing DTS: source ${a.missingDtsCount}, candidate ${b.missingDtsCount}.`);
   const tolerance=Math.max(0.5,a.duration*0.005);''')
 one('''async function measureStreamTimeline(ffprobe, file, streamIndex, type) {
@@ -232,7 +241,7 @@ async function measureStreamTimeline(ffprobe, file, streamIndex, type, onProgres
 one("  const decode=['-v','error','-xerror','-i',output,'-map',`0:${outputIndex}`];", "  const arcDevice=process.env.TDARR_ARC_DEVICE || '/dev/dri/renderD129';\n  const decode=['-v','error','-xerror','-progress','pipe:1','-nostats','-init_hw_device',`vaapi=va:${arcDevice}`,'-init_hw_device','qsv=hw@va','-hwaccel','qsv','-hwaccel_device','hw','-hwaccel_output_format','qsv','-i',output,'-map',`0:${outputIndex}`];")
 one("  for (const [,dstIndex] of tracks.audio) decode.push('-map',`0:${dstIndex}`);", '')
 one('  await runTimelineProcess(ffmpeg,decode);', '''  const seekHealDtsSlack=isSeekHeal?4:0;
-  const candidatePacketTimestampsVerified=durationHints?.strictCandidateFrames===true && a.totalPackets>0 && b.totalPackets>0 && b.missingDtsCount<=a.missingDtsCount+seekHealDtsSlack && (b.outputDtsBackwardCount||0)<=(a.outputDtsBackwardCount||0) && b.outputDtsNonIncreasingCount<=a.outputDtsNonIncreasingCount+(a.subMsDtsSteps||0)+seekHealDtsSlack;
+  const candidatePacketTimestampsVerified=durationHints?.strictCandidateFrames===true && a.totalPackets>0 && b.totalPackets>0 && b.missingDtsCount<=a.missingDtsCount+seekHealDtsSlack && (b.outputDtsBackwardCount||0)<=(a.outputDtsBackwardCount||0) && b.outputDtsNonIncreasingCount<=a.outputDtsNonIncreasingCount+(a.subMsDtsSteps||0)+seekHealDtsSlack+verifiedDecodeTieSlack;
   const proactiveTimestampIsolated=candidatePacketTimestampsVerified && (b.outputDtsNonIncreasingCount>0 || (isSeekHeal && b.missingDtsCount>a.missingDtsCount));
   let videoAttemptCount=0,audioAttemptCount=0;
   if(proactiveTimestampIsolated && typeof durationHints?.log==='function'){
@@ -310,7 +319,7 @@ one('  await runTimelineProcess(ffmpeg,decode);', '''  const seekHealDtsSlack=is
       } finally {if(typeof assertSourceStable==='function')assertSourceStable();}
     }
   });''')
-one('  return await verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks);', '  return await validationStage(validationReport,"timelines",()=>verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks, expected.updateWorker, {source:resolveProbeDuration(src),output:resolveProbeDuration(dst),log:expected.log,verifiedFrames:outputFrameScan?.frames,strictCandidateFrames:hasVerifiedCandidateFrameTimestamps(expected.sourceFrameScan, outputFrameScan),isSeekHeal:isStreamCopyFallback,progressPlan:expected.progressPlan || createStageProgressPlan({})}, expected.assertOriginalUnchanged, expected.audioTimestampRepairIndices || [],validationReport,useQsvDecode(video[0])),"rejected");')
+one('  return await verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks);', '  return await validationStage(validationReport,"timelines",()=>verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks, expected.updateWorker, {source:resolveProbeDuration(src),output:resolveProbeDuration(dst),log:expected.log,verifiedFrames:outputFrameScan?.frames,strictCandidateFrames:candidateFrameTimestampsVerified || hasVerifiedCandidateFrameTimestamps(expected.sourceFrameScan, outputFrameScan),isSeekHeal:isStreamCopyFallback,progressPlan:expected.progressPlan || createStageProgressPlan({})}, expected.assertOriginalUnchanged, expected.audioTimestampRepairIndices || [],validationReport,useQsvDecode(video[0])),"rejected");')
 one('    const specific = lines.filter(l => /error|failed|unsupported|invalid|cannot|only one of them|ratecontrol|qsv|vaapi/i.test(l));\n    const chosen = specific.length > 0 ? specific.slice(-3) : lines.slice(-3);\n    return chosen.join(" | ").substring(0, 240);',
 r'''    const specific = lines.filter(l => /\b(?:error|failed|unsupported|invalid|cannot|could not|only one of them|ratecontrol)\b/i.test(l)
       && !/discarding stream metadata .* because the stream is being re-encoded/i.test(l));
@@ -808,6 +817,7 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
   if (expected.requireMarker && !Object.entries(dst.format?.tags || {}).some(([k,v]) => k.toLowerCase() === "encoded_by" && String(v) === (expected.outputMarker || "ArcAV1_QSV_V15"))) throw new Error("Output completion marker missing");
   // [STAGE:decode:end]
   let outputFrameScan;
+  let candidateFrameTimestampsVerified = false;
   const isStreamCopyFallback = expected.outputMarker === "ArcAV1_SeekHeal_V15";
   const candidateFrameRange = (expected.progressPlan || createStageProgressPlan({})).candidateFrames;
   if (expected.sourceFrameScan || expected.hdr10) {
@@ -843,6 +853,7 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
     if (expected.sourceFrameScan) {
       try {
         compareVideoTimestamps(expected.sourceFrameScan,outputFrameScan);
+        candidateFrameTimestampsVerified = true;
       } catch (tsErr) {
         const tsMatch = String(tsErr?.message || tsErr).match(/^Video presentation timestamp differs at frame (\\d+)/i);
         const mismatchIdx = tsMatch ? Number(tsMatch[1]) : -1;
@@ -851,6 +862,7 @@ one('  // 2. Audio & Subtitle stream count & codec checks', '''  // [STAGE:decod
           recoveredPrefix = await verifySampledPrefixTimestampsWithBestEffort(ffprobeBin, sourcePath, expected.sourceVideoIndex ?? 0, expected.sourceFrameScan, outputFrameScan, mismatchIdx);
         }
         if (!recoveredPrefix) throw tsErr;
+        candidateFrameTimestampsVerified = true;
         if (typeof expected.log === "function") expected.log(`[Validation frames] Verified source prefix timestamps via decoded best_effort_timestamp_time (MP4 ctts offset at frame ${mismatchIdx}).`);
       }
     }
@@ -1253,18 +1265,20 @@ e=e[:a]+'''  log(`[Arc AV1] Processing ${inputPath} using ${qualityLabel} ${qual
       if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
       reportWorkerProgress(args.updateWorker,{percentage:progressPlan.encode.start,fps:0,status:"Retrying: Software SVT-AV1 CRF 28",resetProgress:true});
       result = await runFfmpeg(false, false, true);
-      if (reachedLimit(result)) { log(`[Size guard] ${qualityLabel} ${q} encode hit the source-size cap.`); return {ok:true,size:sourceBytes,ffmpeg:result}; }
+      if (reachedLimit(result)) { log(`[Size guard] ${qualityLabel} ${quality} encode hit the source-size cap.`); return {ok:true,size:sourceBytes,ffmpeg:result}; }
     }
+    const effectiveQ = softwareHdrFallback ? quality : q;
     if (result.status !== 0 || !fs.existsSync(outputPath)) return {ok:false, ffmpeg:result};
     const size = fs.statSync(outputPath).size;
-    log(`[Arc AV1] ${qualityLabel} ${q} produced ${size} bytes; source ${sourceBytes} bytes.`);
+    log(`[Arc AV1] ${qualityLabel} ${effectiveQ} produced ${size} bytes; source ${sourceBytes} bytes.`);
     return {ok:true, size, ffmpeg:result};
   });
-  let res = attempt.result?.ffmpeg || {status: 1, stderr: `No smaller output at ${qualityLabel} ${attempt.quality}`};
+  const attemptQuality = softwareHdrFallback ? quality : attempt.quality;
+  let res = attempt.result?.ffmpeg || {status: 1, stderr: `No smaller output at ${qualityLabel} ${attemptQuality}`};
   if (!attempt.ok && attempt.reason !== "encoder") {
-    if (attempt.reason !== "quality_floor") log(`[Arc AV1] Could not verify a valid output size at ${qualityLabel} ${attempt.quality}.`);
+    if (attempt.reason !== "quality_floor") log(`[Arc AV1] Could not verify a valid output size at ${qualityLabel} ${attemptQuality}.`);
     if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
-    res = {status:1, qualityFloor:attempt.reason === "quality_floor", stderr:`No smaller output at ${qualityLabel} ${attempt.quality}: ${attempt.reason}`};
+    res = {status:1, qualityFloor:attempt.reason === "quality_floor", stderr:`No smaller output at ${qualityLabel} ${attemptQuality}: ${attempt.reason}`};
   }
 '''+e[b:]
 one('  log(`[Arc AV1] Processing ${inputPath} using ${qualityLabel} ${quality}; ${pipelineMode}`);', '''  if (quarantinedCandidate) {

@@ -187,3 +187,26 @@ test('batched audio DTS packet scanner preserves single-stream args and handles 
   assert.equal(singleResult.get(3).packetCount,2);
   assert.equal(singleResult.get(3).timeBaseKnown,true);
 });
+
+test('batched audio DTS scanner skips suffix-matching keys, handles invalid stream indices, and ignores progress callback errors',async()=>{
+  const {scanAudioDtsPacketsBatch}=require('../src/audio_timing');
+  await assert.rejects(
+    scanAudioDtsPacketsBatch('ffprobe','source.mkv',[{index:-1,timeBase:'1/1000'}],async()=>{}),
+    /stream index is invalid/
+  );
+  const res=await scanAudioDtsPacketsBatch(
+    'ffprobe',
+    'source.mkv',
+    [{index:1,timeBase:'1/1000'},{index:2,timeBase:'1/1000'}],
+    async(_bin,_argv,onLine)=>{
+      onLine('my_stream_index=99|stream_index=1|my_dts_time=999|dts_time=0.010|my_pos=1|pos=50');
+      onLine('stream_index=2|dts_time=N/A|pos=100');
+    },
+    ()=>{throw new Error('progress failure');},
+    100
+  );
+  assert.equal(res.get(1).packetCount,1);
+  assert.equal(res.get(1).missingDts,0);
+  assert.equal(res.get(2).packetCount,1);
+  assert.equal(res.get(2).missingDts,1);
+});

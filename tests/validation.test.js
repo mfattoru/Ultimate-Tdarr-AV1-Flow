@@ -555,3 +555,160 @@ test('V16.22 verifyCandidateDecodes accepts exit-0 DTS-HD MA XLL diagnostic and 
   });
   await assert.rejects(verifyCandidateDecodes(nonZeroOpts),e=>e.validation?.outcome==='inconclusive');
 });
+
+test('V16.23 measureStreamTimelinesBatch records equalDtsTimes and verifySourceDecodeTimestampTies authorizes verified MP4 best_effort ties',async()=>{
+  const validation=require('../src/validation');
+  assert.equal(typeof validation.verifySourceDecodeTimestampTies,'function','verifySourceDecodeTimestampTies must be exported');
+
+  const srcMap=await validation.measureStreamTimelinesBatch(
+    'ffprobe',
+    'src.mp4',
+    [{index:0,type:'video'}],
+    async(_bin,_argv,onLine)=>{
+      onLine('pts_time=9.926583|dts_time=9.843167|duration_time=0.041708|pos=100');
+      onLine('pts_time=9.884875|dts_time=9.884875|duration_time=0.041708|pos=200');
+      onLine('pts_time=10.010000|dts_time=9.926583|duration_time=0.041708|pos=300');
+    },
+    undefined,
+    12,
+    'source'
+  );
+  const dstMap=await validation.measureStreamTimelinesBatch(
+    'ffprobe',
+    'dst.mkv',
+    [{index:0,type:'video'}],
+    async(_bin,_argv,onLine)=>{
+      onLine('pts_time=9.885000|dts_time=9.885000|duration_time=0.042000|pos=100');
+      onLine('pts_time=9.927000|dts_time=9.927000|duration_time=0.042000|pos=200');
+      onLine('pts_time=9.927000|dts_time=9.927000|duration_time=0.042000|pos=300');
+      onLine('pts_time=10.010000|dts_time=10.010000|duration_time=0.042000|pos=400');
+    },
+    undefined,
+    12,
+    'candidate'
+  );
+  const srcStats=srcMap.get(0);
+  const dstStats=dstMap.get(0);
+  assert.deepEqual(dstStats.equalDtsTimes,[9.927]);
+
+  // Without verifiedDecodeTieSlack, re-encode rejects equal-DTS tie
+  assert.throws(
+    ()=>validation.validateVideoPacketDts(srcStats,dstStats,{isSeekHeal:false}),
+    e=>e.validation?.outcome==='inconclusive'&&e.validation.code==='video_packet_dts_unverified'
+  );
+
+  // Source decoder best_effort_timestamp tie confirms the 1 equal-DTS tie
+  const seenArgvs=[];
+  const verifiedTieCount=await validation.verifySourceDecodeTimestampTies(
+    'ffprobe',
+    'src.mp4',
+    0,
+    dstStats.equalDtsTimes,
+    async(_bin,argv,onLine)=>{
+      seenArgvs.push(argv);
+      onLine('pts_time=9.926583|best_effort_timestamp_time=9.926583');
+      onLine('pts_time=9.968292|best_effort_timestamp_time=9.926583');
+      onLine('pts_time=10.010000|best_effort_timestamp_time=10.010000');
+    }
+  );
+  assert.equal(verifiedTieCount,1);
+  assert.ok(seenArgvs[0].includes('-read_intervals'));
+
+  assert.doesNotThrow(()=>validation.validateVideoPacketDts(srcStats,dstStats,{isSeekHeal:false,verifiedDecodeTieSlack:verifiedTieCount}));
+  // Unverified extra tie or backward DTS still fails closed
+  assert.throws(
+    ()=>validation.validateVideoPacketDts(srcStats,{...dstStats,outputDtsNonIncreasingCount:2},{isSeekHeal:false,verifiedDecodeTieSlack:verifiedTieCount}),
+    e=>e.validation?.outcome==='inconclusive'&&e.validation.code==='video_packet_dts_unverified'
+  );
+  assert.throws(
+    ()=>validation.validateVideoPacketDts(srcStats,{...dstStats,outputDtsBackwardCount:1},{isSeekHeal:false,verifiedDecodeTieSlack:verifiedTieCount}),
+    e=>e.validation?.outcome==='inconclusive'&&e.validation.code==='video_packet_dts_unverified'
+  );
+
+  // Clean source decoder frames without ties or ctts discrepancy verify 0 ties
+  const cleanTieCount=await validation.verifySourceDecodeTimestampTies(
+    'ffprobe',
+    'clean.mp4',
+    0,
+    [9.927],
+    async(_bin,_argv,onLine)=>{
+      onLine('pts_time=9.884875|best_effort_timestamp_time=9.884875');
+      onLine('pts_time=9.926583|best_effort_timestamp_time=9.884875');
+    }
+  );
+  // Note: cleanTieCount would be 1 if pts !== be; test truly clean monotonic frames:
+  const strictCleanCount=await validation.verifySourceDecodeTimestampTies(
+    'ffprobe',
+    'clean.mp4',
+    0,
+    [9.927],
+    async(_bin,_argv,onLine)=>{
+      onLine('pts_time=9.884875|best_effort_timestamp_time=9.884875');
+      onLine('pts_time=9.926583|best_effort_timestamp_time=9.926583');
+      onLine('pts_time=9.968292|best_effort_timestamp_time=9.968292');
+    }
+  );
+  assert.equal(cleanTieCount,1);
+  assert.equal(strictCleanCount,0);
+
+  // Two nearby ties within 3s are grouped into a single -read_intervals probe window
+  const groupedArgvs=[];
+  const groupedCount=await validation.verifySourceDecodeTimestampTies(
+    'ffprobe',
+    'grouped.mp4',
+    0,
+    [12.0,10.0],
+    async(_bin,argv,onLine)=>{
+      groupedArgvs.push(argv);
+      onLine('pts_time=9.958|best_effort_timestamp_time=9.958');
+      onLine('pts_time=10.000|best_effort_timestamp_time=9.958');
+      onLine('pts_time=11.958|best_effort_timestamp_time=11.958');
+      onLine('pts_time=12.000|best_effort_timestamp_time=11.958');
+    }
+  );
+  assert.equal(groupedArgvs.length,1);
+  assert.equal(groupedCount,2);
+});
+
+test('validation covers remaining edge branches (invalid timeline target, suffix keys, short video, and QSV+software failure)',async()=>{
+  const validation=require('../src/validation');
+  await assert.rejects(
+    validation.measureStreamTimelinesBatch('ffprobe','a.mkv',[{index:-1,type:'video'}],async()=>{}),
+    e=>e.validation?.outcome==='inconclusive'
+  );
+  await assert.rejects(
+    validation.measureStreamTimelinesBatch(
+      'ffprobe',
+      'short.mkv',
+      [{index:0,type:'video'}],
+      async(_bin,_argv,onLine)=>{
+        onLine('my_pts_time=9|pts_time=0.000|dts_time=0.000|duration_time=0.040|pos=10');
+      },
+      undefined,
+      1,
+      'candidate'
+    ),
+    e=>e.validation?.outcome==='inconclusive' && /unavailable or too short/.test(e.message)
+  );
+  // QSV fails with non-null-mux error AND software fallback fails -> records failed qsv_decode_fallback
+  const o=options({
+    canUseQsv:true,
+    runVideo:async mode=>{throw Error(`${mode} decode error`);}
+  });
+  await assert.rejects(verifyCandidateDecodes(o),e=>e.validation?.outcome==='inconclusive');
+  assert.equal(o.report.recoveries.some(r=>r.code==='qsv_decode_fallback'&&r.outcome==='failed'),true);
+
+  // Software-only path (canUseQsv: false) hitting null-mux DTS warning recovers via timestamp-isolated
+  const swNullMux=options({
+    canUseQsv:false,
+    candidatePacketTimestampsVerified:true,
+    runVideo:async mode=>{
+      if(mode==='software')throw Error('[null @ 0x55a1] Application provided invalid, non monotonically increasing dts to muxer in stream 0');
+      return '';
+    }
+  });
+  await verifyCandidateDecodes(swNullMux);
+  completeValidation(swNullMux.report);
+  assert.equal(swNullMux.report.outcome,'recovered');
+  assert.equal(swNullMux.report.recoveries[0].code,'timestamp_isolated_decode');
+});

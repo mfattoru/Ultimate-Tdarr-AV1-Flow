@@ -345,3 +345,93 @@ test('findQuarantineCandidate and storeQuarantineCandidate emit monotonic hashin
   }
   assert.equal(findEvents.at(-1).overallRatio, 1);
 });
+
+test('quarantine covers invalid stageSignatures, 0-byte hash, mid-hash mutation, non-job candidate, cross-device rollback, and directory errors', async t => {
+  const fixture = makeFixture(t);
+  const candPath = makeCandidate(fixture, 'err');
+
+  // Invalid stageSignatures type
+  await assert.rejects(store(fixture, candPath, { stageSignatures: ['bad'] }), /Invalid quarantine stageSignatures/);
+
+  // Candidate outside tdarr-av1-* job directory
+  const outsideCand = path.join(fixture.base, 'outside.mkv');
+  fs.writeFileSync(outsideCand, 'abc');
+  await assert.rejects(store(fixture, outsideCand), /job-owned Tdarr cache directory/);
+
+  // 0-byte source file hashing in findQuarantineCandidate (when manifest exists)
+  const zeroCand = makeCandidate(fixture, 'zero');
+  const storedForZero = await store(fixture, zeroCand);
+  const zeroSource = path.join(fixture.library, 'empty.mkv');
+  fs.writeFileSync(zeroSource, Buffer.alloc(0));
+  const emptyKey = crypto.createHash('sha256').update(fs.realpathSync(zeroSource)).digest('hex');
+  fs.writeFileSync(path.join(storedForZero.quarantineRoot, `${emptyKey}-bad.json`), '{}');
+  assert.equal(await findQuarantineCandidate({ root: fixture.cache, sourcePath: zeroSource, libraryRoots: [fixture.library] }), null);
+
+  // Mid-hash ctimeNs mutation
+  const origFstat = fs.fstatSync;
+  let fstatCalls = 0;
+  t.mock.method(fs, 'fstatSync', (fd, opts) => {
+    const st = origFstat.call(fs, fd, opts);
+    fstatCalls += 1;
+    if (fstatCalls === 2) {
+      return { isFile: () => true, size: st.size, dev: st.dev, ino: st.ino, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs + 1n };
+    }
+    return st;
+  });
+  await assert.rejects(store(fixture, candPath), /changed while hashing/);
+  t.mock.restoreAll();
+
+  // Invalid manifest fields on updateQuarantineFailure
+  const badEntry = await store(fixture, candPath);
+  fs.writeFileSync(badEntry.manifestPath, JSON.stringify({ version: 2 }));
+  await assert.rejects(updateQuarantineFailure(badEntry, { outcome: 'rejected' }), /Invalid quarantine manifest fields/);
+  await removeQuarantineCandidatesForSource({ root: fixture.cache, sourcePath: fixture.sourcePath, libraryRoots: [fixture.library] });
+
+  // Cross-device copy + failure rollback + releaseCapacity error swallowed in finally
+  global.reserveCapacity = reserveCapacity;
+  global.releaseCapacity = async () => { throw new Error('release fail'); };
+  const origStatSync = fs.statSync;
+  const crossCand = makeCandidate(fixture, 'xdev');
+  const realCrossCand = fs.realpathSync(crossCand);
+  const realQDir = fs.realpathSync(path.join(fixture.cache, 'tdarr-av1-quarantine'));
+  t.mock.method(fs, 'statSync', (target, opts) => {
+    const st = origStatSync.call(fs, target, opts);
+    if (opts?.bigint && target === realCrossCand) return { ...st, dev: 111n, isFile: () => true, isDirectory: () => false };
+    if (opts?.bigint && target === realQDir) return { ...st, dev: 222n, isFile: () => false, isDirectory: () => true };
+    return st;
+  });
+  let assertCount = 0;
+  await assert.rejects(store(fixture, crossCand, {
+    assertSourceUnchanged: () => {
+      assertCount += 1;
+      if (assertCount >= 4) throw new Error('post-install source drift');
+    }
+  }), /post-install source drift/);
+  t.mock.restoreAll();
+  delete global.reserveCapacity;
+  delete global.releaseCapacity;
+
+  // Non-file candidate path error in removeQuarantineCandidatesForSource
+  const dirCand = makeCandidate(fixture, 'dirpurge');
+  const dirEntry = await store(fixture, dirCand);
+  fs.unlinkSync(dirEntry.candidatePath);
+  fs.mkdirSync(dirEntry.candidatePath);
+  await assert.rejects(
+    removeQuarantineCandidatesForSource({ root: fixture.cache, sourcePath: fixture.sourcePath, libraryRoots: [fixture.library] }),
+    /not a removable file/
+  );
+  fs.rmdirSync(dirEntry.candidatePath);
+
+  // Regular file blocking tdarr-av1-quarantine directory creation/lookup
+  const blockedCache = path.join(fixture.base, 'blocked-cache');
+  fs.mkdirSync(blockedCache);
+  fs.writeFileSync(path.join(blockedCache, 'tdarr-av1-quarantine'), 'not-a-dir');
+  await assert.rejects(
+    findQuarantineCandidate({ root: blockedCache, sourcePath: fixture.sourcePath, libraryRoots: [fixture.library] }),
+    /Invalid quarantine directory/
+  );
+  await assert.rejects(
+    removeQuarantineCandidatesForSource({ root: blockedCache, sourcePath: fixture.sourcePath, libraryRoots: [fixture.library] }),
+    /Invalid quarantine directory/
+  );
+});

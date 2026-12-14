@@ -1138,3 +1138,40 @@ Replace the single monolithic engine hash (`__PRECHECK_ENGINE_HASH__`) and candi
 
 ## Verification
 - Write failing TDD unit/contract tests in `tests/policy.test.js`, `tests/arr_action.test.js`, `tests/subtitle_timing.test.js`, `tests/validation.test.js`, and `tests/flow.test.js`, then implement Fixes 1–7, rebuild `flow.json`, and verify `make check`.
+
+---
+
+# V16.23 Execution Plan — Production MP4 Equal-DTS Tie Fix, Fallback CRF Log Fix & 100% Test Coverage
+
+## Change Categorization
+- **In-Place Bug Fixes (Non-Breaking Behavioral Refinement) + Test/Coverage Expansion:**
+  1. **Production Error Diagnosis (`Tdarr` Unraid SQLite + `JobReports`):**
+     - The only 3 active `Transcode error` files (`Iron Man 3 (2013)`, `Iron Man 2 (2010)`, and `Everything Everywhere All at Once (2022)`, all `[Bluray-2160p Proper][DV HDR10][EAC3 7.1]-BHDStudio.mp4`) share a container `ctts`/IDR boundary quirk where container packet `pts_time`/`dts_time` (`ffprobe -show_packets`) are strictly increasing (`0` non-increasing DTS), yet FFmpeg's CPU HEVC decoder (`libavcodec`) emits an identical `AVFrame.best_effort_timestamp` (`9.926583 -> 9.926583` at frame 240 in IM2/IM3; `0.917583 -> 0.917583` at frame 24 in EEAAO).
+     - After `av1_qsv` falls back to CPU-decoded `libsvtav1` (or proactive SVT-AV1 routing on EEAAO), `libsvtav1` inherits the duplicate `AVFrame.pts` and outputs 1 equal-DTS packet pair (`outputDtsNonIncreasingCount: 1`, `outputDtsBackwardCount: 0`, `missingDtsCount: 0`). `validateVideoPacketDts` and `STAGE:decode` reject this as `[Validation inconclusive] Candidate video has 1 non-increasing DTS transitions; source has 0.`
+     - All other post-V16.22 failures (`Ace of Diamond S01E38`, `Ace of Diamond S01E58`, `The Naked Gun 2½`) are genuine `[Source media corruption]` (`invalid as first byte of an EBML number`, `[ac3] incomplete frame`).
+  2. **Fallback CRF Log Bug (`scripts/build.py`):**
+     - On `av1_qsv` `Non-monotonic DTS` fallback to `libsvtav1` CRF 28, `runSingleQuality` retained its initial `q` parameter (`22`) in the closure, logging `[Arc AV1] SVT-AV1 CRF 22 produced ...` instead of `CRF 28`.
+  3. **100% Coverage (`scripts/run-coverage.js` + `tests/*.test.js`):**
+     - Bring all 10 `src/*.js` modules tracked in `scripts/run-coverage.js` (`audio_timing.js`, `discord_webhook.js`, `pgs.js`, `precheck_cache.js`, `progress.js`, `quarantine.js`, `reservations.js`, `source_identity.js`, `subtitle_timing.js`, `validation.js`) to **100% line coverage and 100% function coverage** (and maximize branch coverage), and enforce `--test-coverage-lines=100` and `--test-coverage-functions=100`.
+
+## Architectural Review
+- **Files Affected:**
+  - [`src/validation.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/validation.js):
+    - In `measureStreamTimelinesBatch`, record bounded `equalDtsTimes` (up to 16 packet timestamps where `dts === state.previousDts` for `type === 'video'`).
+    - Add `verifySourceDecodeTimestampTies(ffprobe, sourceFile, sourceIndex, candidateEqualDtsTimes, runProcess, sourceFrameCount)` (exported via `src/validation.js`) that probes narrow `-read_intervals` windows (`-show_frames -show_entries frame=pts_time,best_effort_timestamp_time`) around each candidate equal-DTS timestamp and counts transitions confirmed by a source decoder `best_effort_timestamp_time` tie (`be[i] <= be[i-1]` or `Math.abs(pts[i] - be[i]) > 0.002`).
+    - Extend `validateVideoPacketDts(source, candidate, options = {})` to accept `verifiedDecodeTieSlack` (non-negative safe integer, default `0`) alongside `subMsSteps` and `seekHealTolerance`, while continuing to reject any `afterBack > beforeBack`, `afterMissing > beforeMissing + seekHealTolerance`, or unverified DTS ties.
+  - [`scripts/build.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build.py):
+    - Inside `verifyVideoTimeline` (`STAGE:decode`), when `!isSeekHeal && durationHints?.strictCandidateFrames === true && (b.outputDtsBackwardCount || 0) <= (a.outputDtsBackwardCount || 0) && b.missingDtsCount <= a.missingDtsCount`, and `0 < b.outputDtsNonIncreasingCount - (a.outputDtsNonIncreasingCount + (a.subMsDtsSteps || 0)) <= 4`, invoke `verifySourceDecodeTimestampTies(...)`, pass `{ isSeekHeal, verifiedDecodeTieSlack }` to `validateVideoPacketDts`, and add `verifiedDecodeTieSlack` to `candidatePacketTimestampsVerified` so `proactiveTimestampIsolated` validates via `verifyTimestampIsolatedVideo`.
+    - In `runSingleQuality` callback (around line 1260), compute `const effectiveQ = softwareHdrFallback ? quality : q;` so `SVT-AV1 CRF 28` fallback logs `CRF 28` accurately (and return/propagate `effectiveQ` cleanly).
+  - [`scripts/run-coverage.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/run-coverage.js):
+    - Raise `--test-coverage-lines=100` and `--test-coverage-functions=100`.
+  - **Tests (`tests/*.test.js`):**
+    - [`tests/validation.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/validation.test.js): Add TDD unit tests for `measureStreamTimelinesBatch` `equalDtsTimes`, `verifySourceDecodeTimestampTies`, `validateVideoPacketDts` `verifiedDecodeTieSlack` (accepting verified ties and rejecting unverified/backward/missing ties), plus tests covering lines `204`, `234-235`, `286-287`, `385-386`.
+    - [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js): Add contract tests for `verifyVideoTimeline` `verifiedDecodeTieSlack` wiring and `SVT-AV1 CRF 28` fallback logging (`effectiveQ`).
+    - [`tests/audio_timing.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/audio_timing.test.js), [`tests/discord_webhook.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/discord_webhook.test.js), [`tests/pgs.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/pgs.test.js), [`tests/precheck_cache.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/precheck_cache.test.js), [`tests/progress.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/progress.test.js), [`tests/quarantine.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/quarantine.test.js), [`tests/reservations.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/reservations.test.js), [`tests/source_identity.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/source_identity.test.js), [`tests/subtitle_timing.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/subtitle_timing.test.js): Add unit tests covering every remaining uncovered line, function, and edge-case branch.
+  - [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json): Regenerate deterministically via `python3 scripts/build.py`.
+
+## Step-by-Step Execution Path (TDD)
+1. **Red Phase:** Write failing tests in `tests/validation.test.js` and `tests/flow.test.js` for the MP4 `best_effort_timestamp` equal-DTS tie fix and fallback CRF logging, plus failing coverage threshold / uncovered path tests across `tests/*.test.js`; run `npm run test:coverage` to observe expected failures.
+2. **Green Phase:** Implement `equalDtsTimes`, `verifySourceDecodeTimestampTies`, and `verifiedDecodeTieSlack` in `src/validation.js`, wire into `scripts/build.py` (alongside the `effectiveQ` log fix), and rebuild `flow.json` via `python3 scripts/build.py`.
+3. **Refactor & Verify:** Update `scripts/run-coverage.js` thresholds to 100%, run `python3 scripts/stage_signatures.py --check-isolation` and `make check` (`build`, `test:coverage`, `git diff --check`) confirming 100% lines and 100% functions across all tracked modules with 0 failures.

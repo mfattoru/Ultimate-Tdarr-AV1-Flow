@@ -89,6 +89,20 @@ const isNullMuxDtsOnlyDiagnostic=text=>{
   }
   return sawMuxDts;
 };
+const readValidationCompactField=(text,key)=>{
+  const token=`${key}=`;
+  let pos=0;
+  while(true){
+    const found=text.indexOf(token,pos);
+    if(found<0)return undefined;
+    if(found===0||text.charCodeAt(found-1)===124){
+      const valStart=found+token.length;
+      const bar=text.indexOf('|',valStart);
+      return bar<0?text.slice(valStart):text.slice(valStart,bar);
+    }
+    pos=found+1;
+  }
+};
 const validateVideoPacketDts=(source,candidate,options={})=>{
   const before=source?.outputDtsNonIncreasingCount,after=candidate?.outputDtsNonIncreasingCount;
   if(!Number.isSafeInteger(before)||before<0||!Number.isSafeInteger(after)||after<0)
@@ -97,9 +111,63 @@ const validateVideoPacketDts=(source,candidate,options={})=>{
   const afterBack=Number.isSafeInteger(candidate?.outputDtsBackwardCount)&&candidate.outputDtsBackwardCount>=0?candidate.outputDtsBackwardCount:0;
   const subMsSteps=Number.isSafeInteger(source?.subMsDtsSteps)&&source.subMsDtsSteps>0?source.subMsDtsSteps:0;
   const seekHealTolerance=options?.isSeekHeal===true?4:0;
+  const decodeTieSlack=options?.isSeekHeal!==true&&Number.isSafeInteger(options?.verifiedDecodeTieSlack)&&options.verifiedDecodeTieSlack>0?options.verifiedDecodeTieSlack:0;
   const beforeMissing=Number.isSafeInteger(source?.missingDtsCount)&&source.missingDtsCount>=0?source.missingDtsCount:0;
   const afterMissing=Number.isSafeInteger(candidate?.missingDtsCount)&&candidate.missingDtsCount>=0?candidate.missingDtsCount:0;
-  if(afterBack>beforeBack||after>before+subMsSteps+seekHealTolerance||(seekHealTolerance>0&&afterMissing>beforeMissing+seekHealTolerance))throw validationFailure('inconclusive','timelines','video_packet_dts_unverified',`Candidate video has ${after} non-increasing DTS transitions; source has ${before}. Review packet timing before replacement.`);
+  if(afterBack>beforeBack||after>before+subMsSteps+seekHealTolerance+decodeTieSlack||(seekHealTolerance>0&&afterMissing>beforeMissing+seekHealTolerance))throw validationFailure('inconclusive','timelines','video_packet_dts_unverified',`Candidate video has ${after} non-increasing DTS transitions; source has ${before}. Review packet timing before replacement.`);
+};
+/** Probe narrow source windows around candidate equal-DTS ties to verify matching decoder best_effort_timestamp ties. */
+const verifySourceDecodeTimestampTies=async(ffprobe,sourceFile,sourceIndex,candidateEqualDtsTimes,runProcess)=>{
+  const times=Array.isArray(candidateEqualDtsTimes)?candidateEqualDtsTimes.filter(Number.isFinite):[];
+  if(!times.length||times.length>4||typeof runProcess!=='function')return 0;
+  const sortedTimes=times.slice().sort((x,y)=>x-y);
+  const windows=[];
+  for(const t of sortedTimes){
+    const prev=windows[windows.length-1];
+    if(prev&&t-prev.end<=3){
+      prev.end=t;
+      prev.targets.push(t);
+    }else{
+      windows.push({start:t,end:t,targets:[t]});
+    }
+  }
+  let verified=0;
+  for(const win of windows){
+    const startSec=Math.max(0,win.start-5);
+    const interval=startSec===0
+      ?`%${(win.end+3).toFixed(3)}`
+      :`${startSec.toFixed(3)}%${(win.end+3).toFixed(3)}`;
+    const argv=[
+      '-v','error','-select_streams',String(sourceIndex),
+      '-read_intervals',interval,
+      '-show_frames','-show_entries','frame=pts_time,best_effort_timestamp_time',
+      '-of','compact=p=0:nk=0',sourceFile
+    ];
+    const frames=[];
+    await runProcess(ffprobe,argv,line=>{
+      const text=String(line||'');
+      const beRaw=readValidationCompactField(text,'best_effort_timestamp_time');
+      const ptsRaw=readValidationCompactField(text,'pts_time');
+      if(beRaw===undefined&&ptsRaw===undefined)return;
+      const be=beRaw!==undefined&&beRaw!=='N/A'&&beRaw!==''?Number(beRaw):NaN;
+      const pts=ptsRaw!==undefined&&ptsRaw!=='N/A'&&ptsRaw!==''?Number(ptsRaw):NaN;
+      if(Number.isFinite(be))frames.push({be,pts});
+    });
+    const matchedIndices=new Set();
+    for(const target of win.targets){
+      for(let i=1;i<frames.length;i++){
+        if(matchedIndices.has(i))continue;
+        const curr=frames[i],prev=frames[i-1];
+        if(Math.abs(curr.be-target)>2.5)continue;
+        if(curr.be<=prev.be||(Number.isFinite(curr.pts)&&Math.abs(curr.pts-curr.be)>0.002)){
+          matchedIndices.add(i);
+          verified++;
+          break;
+        }
+      }
+    }
+  }
+  return verified;
 };
 const validateRetainedAttachments=(sourceStreams,candidateStreams,sourceIndices)=>{
   if(!Array.isArray(sourceStreams)||!Array.isArray(candidateStreams)||!Array.isArray(sourceIndices))
@@ -200,7 +268,7 @@ const verifyCandidateDecodes=async({report,canUseQsv=true,candidatePacketTimesta
     catch(error){
       if(await handleNullMuxTimestamp(error))return;
       if(qsvError)report.recoveries.push({code:'qsv_decode_fallback',outcome:'failed',diagnostic:validationDetail(qsvError)});
-      await failDecode('video',[{sourceIndex:sourceVideoIndex,error}]);
+      return await failDecode('video',[{sourceIndex:sourceVideoIndex,error}]);
     }
     if(qsvError)report.recoveries.push({code:'qsv_decode_fallback',outcome:'passed',diagnostic:validationDetail(qsvError)});
   });
@@ -253,6 +321,7 @@ const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, o
       outputDtsNonIncreasingCount: 0,
       outputDtsBackwardCount: 0,
       subMsDtsSteps: 0,
+      equalDtsTimes: [],
       missingDtsCount: 0,
       missingPtsPackets: [],
       missingTimestampPackets: [],
@@ -272,20 +341,7 @@ const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, o
     bitmap[byteIndex] |= 1 << (ordinal % 8);
     return bitmap;
   };
-  const readCompactField = (text, key) => {
-    const token = `${key}=`;
-    let pos = 0;
-    while (true) {
-      const found = text.indexOf(token, pos);
-      if (found < 0) return undefined;
-      if (found === 0 || text.charCodeAt(found - 1) === 124) {
-        const valStart = found + token.length;
-        const bar = text.indexOf('|', valStart);
-        return bar < 0 ? text.slice(valStart) : text.slice(valStart, bar);
-      }
-      pos = found + 1;
-    }
-  };
+  const readCompactField = readValidationCompactField;
   const needSize = orderedStates.some(s => s.ignoreEmptySubtitleMaxBytes > 0);
   const singleState = orderedStates.length === 1 ? orderedStates[0] : null;
   const packetEntries = singleState
@@ -345,6 +401,7 @@ const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, o
         if (dts <= state.previousDts) {
           state.outputDtsNonIncreasingCount++;
           if (dts < state.previousDts) state.outputDtsBackwardCount++;
+          else if (state.type === 'video' && state.equalDtsTimes.length < 16) state.equalDtsTimes.push(dts);
         } else if (dts - state.previousDts <= 0.001 + 1e-6) {
           state.subMsDtsSteps++;
         }
@@ -394,6 +451,7 @@ const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, o
       outputDtsNonIncreasingCount: state.outputDtsNonIncreasingCount,
       outputDtsBackwardCount: state.outputDtsBackwardCount,
       subMsDtsSteps: state.subMsDtsSteps,
+      equalDtsTimes: state.equalDtsTimes,
       missingDtsCount: state.missingDtsCount,
       missingPtsCount: state.missingPtsCount,
       missingPtsPackets: state.missingPtsPackets,
@@ -408,4 +466,4 @@ const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, o
   }
   return results;
 };
-if(typeof module!=='undefined')module.exports={newValidationReport,validationFailure,validationUnavailable,validationStage,completeValidation,validateVideoPacketDts,validateRetainedAttachments,verifyCandidateDecodes,verifyTimestampIsolatedVideo,isVerificationInfrastructureDiagnostic,measureStreamTimelinesBatch};
+if(typeof module!=='undefined')module.exports={newValidationReport,validationFailure,validationUnavailable,validationStage,completeValidation,validateVideoPacketDts,verifySourceDecodeTimestampTies,validateRetainedAttachments,verifyCandidateDecodes,verifyTimestampIsolatedVideo,isVerificationInfrastructureDiagnostic,measureStreamTimelinesBatch};

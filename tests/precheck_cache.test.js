@@ -178,3 +178,74 @@ test('source precheck cache tolerates an isolated trailing NaN/null timestamp wh
   assert.equal(saveCandidateFramesCache(entry,sig,trailingMissing.frameScan),false);
   assert.equal(saveCandidateFramesCache(entry,sig,{...trailingMissing.frameScan,timestamps:[0.04,0.08,0.12,null]}),false);
 });
+
+test('precheck_cache covers path validation, envelope corruption/cleanup, legacy migration, and HDR preflight error branches',t=>{
+  const zlib=require('node:zlib');
+  const entry={...fixture(t),sourceKey:'a'.repeat(64),candidateHash:'e'.repeat(64)};
+  const data=evidence();
+  const v1='1'.repeat(64),a1='2'.repeat(64),h1='3'.repeat(64),sig='d'.repeat(64);
+
+  // Path and identity validation guards
+  assert.throws(()=>removePrecheckCache({...entry,quarantineRoot:path.join(entry.root,'other')}),/Invalid precheck cache path/);
+  assert.throws(()=>removePrecheckCache({...entry,candidatePath:path.join(entry.quarantineRoot,'wrong.mkv')}),/Invalid precheck cache path/);
+  assert.throws(()=>sourcePrecheckPathFor({...entry,sourceKey:'bad'}),/Invalid precheck source identity/);
+  assert.throws(()=>sourcePrecheckPathFor({...entry,sourceKey:'c'.repeat(64)}),/Invalid precheck source identity/);
+  assert.throws(()=>candidateFramesPathFor({...entry,candidateHash:'bad'}),/Invalid candidate frames identity/);
+  assert.throws(()=>candidateFramesPathFor({...entry,candidatePath:path.join(entry.quarantineRoot,'wrong.mkv')}),/Invalid candidate frames cache path/);
+
+  // Invalid signatures and data in save/load wrappers (both boolean false/miss and catch blocks)
+  assert.equal(savePrecheckCache({...entry,root:'/nonexistent-tdarr-precheck-dir'},sig,data),false);
+  assert.equal(loadPrecheckCache({...entry,root:'/nonexistent-tdarr-precheck-dir'},sig),null);
+  assert.equal(saveSourcePrecheck(entry,{videoSignature:v1,audioSignature:'bad'},data),false);
+  assert.equal(saveSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1,hdrSignature:'bad'},{...data,hdrPreflight:{route:'dovi5_hdr10',frames:10}}),false);
+  assert.equal(saveSourcePrecheck({...entry,root:'/nonexistent-tdarr-precheck-dir'},{videoSignature:v1,audioSignature:a1},data),false);
+  assert.equal(loadSourcePrecheck(entry,{videoSignature:'bad',audioSignature:a1}).videoReason,'invalid_signature');
+  assert.equal(loadSourcePrecheck({...entry,root:'/nonexistent-tdarr-precheck-dir'},{videoSignature:v1,audioSignature:a1}).hit,'none');
+  assert.equal(saveCandidateFramesCache({...entry,root:'/nonexistent-tdarr-precheck-dir'},sig,data.frameScan),false);
+  assert.equal(loadCandidateFramesCache({...entry,root:'/nonexistent-tdarr-precheck-dir'},sig).reason,'corrupt');
+
+  // writeSignedEnvelope cleanup on rename failure
+  t.mock.method(fs,'renameSync',()=>{throw new Error('rename fail');});
+  assert.equal(saveSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1},data),false);
+  t.mock.restoreAll();
+
+  // Directory/oversized/bad-checksum envelope corruption
+  const srcCachePath=sourcePrecheckPathFor(entry);
+  fs.mkdirSync(srcCachePath);
+  assert.equal(loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1}).videoReason,'corrupt');
+  fs.rmdirSync(srcCachePath);
+
+  fs.writeFileSync(srcCachePath,zlib.gzipSync(JSON.stringify({checksum:'0'.repeat(64),payload:'{}'})));
+  assert.equal(loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1}).videoReason,'corrupt');
+  fs.unlinkSync(srcCachePath);
+
+  // Legacy candidate-coupled v2 migration via precheckPathFor
+  const legacyPath=`${entry.candidatePath}.prechecks.gz`;
+  const legacyPayload=JSON.stringify({version:2,sourceHash:entry.sourceHash,videoSignature:v1,audioSignature:a1,data});
+  const crypto=require('node:crypto');
+  const legacyChecksum=crypto.createHash('sha256').update(legacyPayload).digest('hex');
+  fs.writeFileSync(legacyPath,zlib.gzipSync(JSON.stringify({checksum:legacyChecksum,payload:legacyPayload})));
+  const migrated=loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1});
+  assert.equal(migrated.hit,'full');
+  assert.equal(migrated.migratedFromLegacy,true);
+  fs.unlinkSync(legacyPath);
+
+  // HDR preflight signature branches: invalid, missing, corrupt
+  assert.equal(saveSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1},data),true);
+  assert.equal(loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1,hdrSignature:'bad'}).hdrReason,'invalid_signature');
+  assert.equal(loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1,hdrSignature:h1}).hdrReason,'missing');
+
+  // Non-empty audio.repairs entry exercises validAudioPrecheckEvidence repairs check
+  const dataWithRepairs={...data,audio:{...data.audio,repairs:[[1,{adjustedPackets:2,maxRepairSeconds:0.01}]]}};
+  assert.equal(saveSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1},dataWithRepairs),true);
+  assert.equal(loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1}).hit,'full');
+
+  // Write valid envelope with corrupt hdrPreflight
+  const corruptHdrPayload=JSON.stringify({
+    version:2,sourceHash:entry.sourceHash,videoSignature:v1,audioSignature:a1,hdrSignature:h1,
+    data:{...data,hdrPreflight:{route:'dovi5_hdr10',frames:0}}
+  });
+  const hdrSum=crypto.createHash('sha256').update(corruptHdrPayload).digest('hex');
+  fs.writeFileSync(srcCachePath,zlib.gzipSync(JSON.stringify({checksum:hdrSum,payload:corruptHdrPayload})));
+  assert.equal(loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1,hdrSignature:h1}).hdrReason,'corrupt');
+});

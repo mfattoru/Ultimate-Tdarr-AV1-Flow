@@ -287,3 +287,28 @@ test('failed reservation record replacement removes its temporary file and keeps
   assert.deepEqual(fs.readdirSync(ledger).filter(name=>name.endsWith('.tmp')),[]);
   await releaseCapacity(owner);
 });
+
+test('termination signal handler cleans tracked children and job workspaces before exiting', async t => {
+  const dir=fixture(t), workspace=path.join(dir,'tdarr-av1-sigterm');
+  fs.mkdirSync(workspace);
+  const owner=await reserveCapacity(options(dir,10n));
+  await registerReservationWorkspace(owner,workspace);
+  const killed=[];
+  const fakeChild={kill(sig){killed.push(sig);}};
+  trackReservationChild(fakeChild);
+
+  const exitCodes=[];
+  const origExit=process.exit;
+  process.exit=code=>{exitCodes.push(code);};
+  try {
+    process.emit('SIGTERM');
+    process.emit('SIGINT');
+    assert.deepEqual(killed,['SIGKILL','SIGKILL']);
+    assert.equal(fs.existsSync(workspace),false);
+    assert.deepEqual(exitCodes,[143,130]);
+  } finally {
+    process.exit=origExit;
+    untrackReservationChild(fakeChild);
+    await releaseCapacity(owner);
+  }
+});

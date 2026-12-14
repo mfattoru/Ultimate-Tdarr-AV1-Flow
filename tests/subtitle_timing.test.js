@@ -369,6 +369,19 @@ test('V16.22 validateCopiedSubtitlePackets allows zero-duration empty ASS spacer
  const ok=validateCopiedSubtitlePackets(source,output,0,0.5);
  assert.equal(ok.packetCount,3);
 
+ // Duplicate cues (same cueHash) exercise bucket sorting in validateCopiedSubtitlePackets
+ const dupSource=[
+  mkLine('5.000','1.000','2,0,Default,,0,0,0,,Repeated'),
+  mkLine('1.000','1.000','1,0,Default,,0,0,0,,Repeated')
+ ];
+ const dupOutput=[
+  mkLine('1.000','1.000','1,0,Default,,0,0,0,,Repeated'),
+  mkLine('5.000','1.000','2,0,Default,,0,0,0,,Repeated')
+ ];
+ const dupRes=validateCopiedSubtitlePackets(dupSource,dupOutput,0,0.5);
+ assert.equal(dupRes.packetCount,2);
+ assert.equal(dupRes.reorderedPackets,2);
+
  // Omitting a zero-duration cue that has actual dialogue text must still reject
  const nonEmptyZeroDur=[
   ...source.slice(0,3),
@@ -382,4 +395,27 @@ test('V16.22 validateCopiedSubtitlePackets allows zero-duration empty ASS spacer
   mkLine('1404.960','1.000','4,5,Default,,0,0,0,,')
  ];
  assert.throws(()=>validateCopiedSubtitlePackets(positiveDurEmpty,output,0,0.5),/packet count changed/);
+});
+
+test('validateCopiedSubtitlePackets rejects increased or empty output counts and readSubtitlePackets ignores progress errors',async t=>{
+ const {validateCopiedSubtitlePackets,readSubtitlePackets}=require('../src/subtitle_timing');
+ const pkt={pts:1,dts:1,duration:1,position:0,payloadHash:'SHA256:'+'a'.repeat(64)};
+ assert.throws(()=>validateCopiedSubtitlePackets([pkt],[pkt,pkt],0,0.5),/packet count changed/);
+ assert.throws(()=>validateCopiedSubtitlePackets([pkt],[],0,0.5),/packet count changed/);
+
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'v15-sub-prog-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const media=path.join(dir,'sample.mkv');
+ fs.writeFileSync(media,'abc');
+ const origRun=global.runTimelineProcess;
+ global.runTimelineProcess=async(_bin,_argv,onLine)=>{
+  onLine('pts_time=0.500|dts_time=0.500|duration_time=0.500|pos=3|data_hash=SHA256:'+'a'.repeat(64));
+ };
+ try{
+  const packets=await readSubtitlePackets('ffprobe',media,0,()=>{throw new Error('ui error');},10);
+  assert.equal(packets.length,1);
+ }finally{
+  global.runTimelineProcess=origRun;
+ }
 });

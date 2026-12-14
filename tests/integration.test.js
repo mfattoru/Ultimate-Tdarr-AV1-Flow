@@ -19,7 +19,7 @@ child.execFileSync('ffmpeg',['-v','error','-i',source,'-map','0:0','-map','0:1',
 child.execFileSync('ffmpeg',['-v','error','-i',multiAudioSource,'-map','0','-c:v','libsvtav1','-preset','12','-crf','45','-svtav1-params','lp=1:log-level=0','-c:a','copy','-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709','-metadata:g','encoded_by=ArcAV1_QSV_V15','-y',multiAudioCandidate],{stdio:'ignore'});
 assert.ok(fs.statSync(multiAudioCandidate).size < fs.statSync(multiAudioSource).size);
 function argsFor(file,logs=[]) { const f={_id:file,container:'mkv',file_size:fs.statSync(file).size/1024/1024}; return {inputFileObj:{...f},originalLibraryFile:{...f},workDir:dir,variables:{user:{min_cache_free_mb:1}},ffmpegPath:'ffmpeg',librarySettings:{folder:dir},jobLog:m=>logs.push(String(m))}; }
-function load({sourceDiagnosticChunks,qsvValidationFailure=false,qsvTimestampFailure=false,qsvTimestampExitZero=false,qsvLongTimestampLines=false,qsvEmitFullProgress=false,matchedVideoDtsTies=false,matchedSubFramePtsTie=false,audioDtsDenseScan=false,onSlowAudioTimeline=null,sourceFieldOrder=null,candidateFieldOrder=null,cpuValidationFailure=false,dropCandidateAudio=false,alwaysLarge=false,failEncoding=false,failRemux=false,remuxBloat=false,missingPrlimit=false,limitOnFirst=false,uhd=false,mediainfo=true,missingSourceSar=false,candidateMissingSar=false,mediaInfoPixelAspectRatio,candidateMediaInfoPixelAspectRatio,hdr=false,dovi5Test=false,colorOverride=null,mediaInfoOverride=null,candidateSideData=null,extraVideo=false,extraVideoFrames=1,denyIso=false,sourceCorruption=false,sourceCorruptionDiagnostic='[Source media corruption] [h264] Invalid NAL unit size (999 > 8)',forceSourceAudioBatchFailure=false,corruptSourceAudioStream='0:2',moveDuringSourceScan=false,changeMovedContent=false,unlinkHardlinkDuringSourceScan=null,subtitleDtsRegression=false,inputPath=source,smallerOutput=candidate,codeOverride=null}={}) {
+function load({sourceDiagnosticChunks,qsvValidationFailure=false,qsvTimestampFailure=false,qsvTimestampExitZero=false,qsvLongTimestampLines=false,qsvEmitFullProgress=false,matchedVideoDtsTies=false,matchedSubFramePtsTie=false,matchedDecodeTieFallback=false,audioDtsDenseScan=false,onSlowAudioTimeline=null,sourceFieldOrder=null,candidateFieldOrder=null,cpuValidationFailure=false,dropCandidateAudio=false,alwaysLarge=false,failEncoding=false,failRemux=false,remuxBloat=false,missingPrlimit=false,limitOnFirst=false,uhd=false,mediainfo=true,missingSourceSar=false,candidateMissingSar=false,mediaInfoPixelAspectRatio,candidateMediaInfoPixelAspectRatio,hdr=false,dovi5Test=false,colorOverride=null,mediaInfoOverride=null,candidateSideData=null,extraVideo=false,extraVideoFrames=1,denyIso=false,sourceCorruption=false,sourceCorruptionDiagnostic='[Source media corruption] [h264] Invalid NAL unit size (999 > 8)',forceSourceAudioBatchFailure=false,corruptSourceAudioStream='0:2',moveDuringSourceScan=false,changeMovedContent=false,unlinkHardlinkDuringSourceScan=null,subtitleDtsRegression=false,inputPath=source,smallerOutput=candidate,codeOverride=null}={}) {
   const calls=[],commands=[],logs=[],audioDecodeCommands=[],audioDtsScanCommands=[],timelineScanCommands=[]; let initialProbe=true,moverSimulated=false,doviExtractCalls=0;
   const fakeFs=new Proxy(fs,{get(t,p){if(p==='unlinkSync' && denyIso)return name=>{if(String(name).endsWith('.iso'))throw Error('simulated ISO permission error');return t.unlinkSync(name)};if(p==='accessSync')return (name,...args)=>(name==='/dev/dri/renderD129'||(dovi5Test&&name==='/usr/share/vulkan/icd.d/intel_icd.json'))?undefined:t.accessSync(name,...args);return t[p]}});
   const fakeChild={...child,
@@ -97,6 +97,34 @@ function load({sourceDiagnosticChunks,qsvValidationFailure=false,qsvTimestampFai
           lines.push(isPkt
             ? `pts_time=${pts}|dts_time=${pts}|pos=${1024+i*512}`
             : `frame|best_effort_timestamp_time=${pts}|pkt_pos=${1024+i*512}|interlaced_frame=0|color_range=tv|color_space=bt709|color_primaries=bt709|color_transfer=bt709`);
+        }
+        queueMicrotask(()=>{process.stdout.end(lines.join('\n')+'\n');process.stderr.end();process.emit('close',0,null);});
+        return process;
+      }
+      if(matchedDecodeTieFallback&&cmd==='ffprobe'&&args.includes('-show_frames')&&args.includes('-read_intervals')&&args.includes('compact=p=0:nk=0')&&args.includes(inputPath)){
+        const {EventEmitter}=require('node:events');const {PassThrough}=require('node:stream');
+        const process=new EventEmitter();process.stdout=new PassThrough();process.stderr=new PassThrough();process.kill=()=>{};
+        const lines=[];
+        for(let i=0;i<96;i++){
+          const pts=(i/24).toFixed(6),be=(i===24?23/24:i/24).toFixed(6);
+          lines.push(`frame|pts_time=${pts}|best_effort_timestamp_time=${be}`);
+        }
+        queueMicrotask(()=>{process.stdout.end(lines.join('\n')+'\n');process.stderr.end();process.emit('close',0,null);});
+        return process;
+      }
+      if(matchedDecodeTieFallback&&cmd==='ffprobe'&&args.includes('-show_packets')&&((args.includes('packet=pts_time,dts_time,duration_time,pos')&&args.includes('-select_streams')&&args[args.indexOf('-select_streams')+1]==='0')||args.includes('packet=stream_index,pts_time,dts_time,duration_time,pos'))){
+        const {EventEmitter}=require('node:events');const {PassThrough}=require('node:stream');
+        const process=new EventEmitter();process.stdout=new PassThrough();process.stderr=new PassThrough();process.kill=()=>{};
+        const batched=args.includes('packet=stream_index,pts_time,dts_time,duration_time,pos');
+        const target=args[args.length-1],isSrc=target===inputPath;
+        const lines=[];
+        for(let i=0;i<96;i++){
+          const pts=(i/24).toFixed(6),dts=((!isSrc&&i===24?23:i)/24).toFixed(6);
+          lines.push(`${batched?'stream_index=0|':''}pts_time=${pts}|dts_time=${dts}|duration_time=0.041667|pos=${1024+i*512}`);
+        }
+        if(batched){
+          const extra=child.execFileSync('ffprobe',['-v','error','-select_streams','a','-show_packets','-show_entries','packet=stream_index,pts_time,dts_time,duration_time,pos','-of','compact=p=0:nk=0',target],{encoding:'utf8'}).trim();
+          if(extra) lines.push(extra);
         }
         queueMicrotask(()=>{process.stdout.end(lines.join('\n')+'\n');process.stderr.end();process.emit('close',0,null);});
         return process;
@@ -205,6 +233,7 @@ function load({sourceDiagnosticChunks,qsvValidationFailure=false,qsvTimestampFai
         }
         process.stdout.write('out_time_us=2000000\nfps=24\nprogress=continue\n');
         if(limitOnFirst&&q===22){fs.copyFileSync(source,av[av.length-1]);process.emit('close',null,'SIGXFSZ');return;}
+        if(matchedDecodeTieFallback&&av.includes('av1_qsv')){process.stderr.write('[vost#0:0/av1_qsv @ 0x123] Non-monotonic DTS; previous: 239, current: 239; changing to 240.\n');process.emit('close',1,null);return;}
         if(failEncoding){process.stderr.write('simulated failure');process.emit('close',1,null);return;}
         if(dropCandidateAudio)child.execFileSync('ffmpeg',['-v','error','-i',smallerOutput,'-map','0:0','-c','copy','-metadata:g','encoded_by=ArcAV1_QSV_V15','-y',av[av.length-1]],{stdio:'ignore'});
         else fs.copyFileSync(alwaysLarge||q===20?inputPath:smallerOutput,av[av.length-1]);process.emit('close',0,null);
@@ -1433,4 +1462,18 @@ test('V16.19 TDARR_PREFER_RAM_CACHE defaults to off and skips /dev/shm',async()=
  } finally {
   if(prevRam===undefined)delete process.env.TDARR_PREFER_RAM_CACHE;else process.env.TDARR_PREFER_RAM_CACHE=prevRam;
  }
+});
+
+test('V16.23 QSV Non-monotonic DTS fallback logs SVT-AV1 CRF 28 and accepts verified source decoder best_effort_timestamp tie',async()=>{
+ const svtOut=path.join(dir,'v1623-svt-fallback.mkv');
+ child.execFileSync('ffmpeg',['-v','error','-i',candidate,'-c','copy','-metadata:g','encoded_by=ArcAV1_SVTAV1_HDRFallback_V15','-y',svtOut],{stdio:'ignore'});
+ const x=load({matchedDecodeTieFallback:true,smallerOutput:svtOut});
+ const a=argsFor(source,x.logs);
+ const res=await run(x,a);
+ assert.equal(res.outputNumber,1,a.variables.user.failure_reason||x.logs.slice(-12).join('\n'));
+ assert.deepEqual(x.calls,[22,28],'must fall back from av1_qsv ICQ 22 to libsvtav1 CRF 28');
+ assert.ok(x.logs.some(line=>line.includes('[Arc AV1] SVT-AV1 CRF 28 produced ')),'must log effective CRF 28 after QSV fallback');
+ assert.equal(x.logs.some(line=>line.includes('SVT-AV1 CRF 22 produced ')),false,'must not log stale initial ICQ 22 as SVT-AV1 CRF');
+ assert.ok(x.logs.some(line=>line.includes('[Video packets] Verified 1 candidate equal-DTS tie(s) against source decoder best_effort_timestamp_time.')),'must log verified equal-DTS decode tie');
+ assert.equal(a.variables.user.validation_report?.recoveries?.some(r=>r.code==='timestamp_isolated_decode'&&r.outcome==='passed'),true,'must route matched candidate DTS tie through timestamp_isolated_decode');
 });

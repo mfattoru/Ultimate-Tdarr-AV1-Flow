@@ -358,3 +358,10 @@ test('V16.22 engine fixes subtitle EBML classification, map_metadata input order
  // Fix 7: QSV Non-monotonic DTS mux error triggers SVT-AV1 software fallback
  assert.ok(engine.includes('Software SVT-AV1 Fallback (QSV Non-monotonic DTS avoidance)'),'QSV Non-monotonic DTS error must fall back to SVT-AV1');
 });
+
+test('V16.23 engine propagates verified MP4 ctts frames flag, verifies source decode DTS ties in STAGE:decode, and logs accurate fallback CRF',()=>{
+ const decodeSections=Array.from(engine.matchAll(/\/\/ \[STAGE:decode:start\]([\s\S]*?)\/\/ \[STAGE:decode:end\]/g),m=>m[1]);
+ assert.ok(decodeSections.some(section=>section.includes('verifySourceDecodeTimestampTies(') && section.includes('verifiedDecodeTieSlack')),'STAGE:decode must verify source decode timestamp ties and pass verifiedDecodeTieSlack');
+ assert.ok(engine.includes('candidateFrameTimestampsVerified'),'validateOutput must preserve verified frame timestamp state after verifySampledPrefixTimestampsWithBestEffort');
+ assert.ok(engine.includes('const effectiveQ = softwareHdrFallback ? quality : q;'),'SVT-AV1 fallback logging must use effectiveQ (CRF 28) instead of stale q');
+});

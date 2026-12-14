@@ -309,3 +309,78 @@ test('createStallSafeProgressEmitter emits micro-nudges past 0.92 ratio in Dolby
  for(let i=1;i<updates.length;i++) assert.ok(updates[i].percentage>=updates[i-1].percentage);
  assert.ok(updates.at(-1).percentage>0.94 && updates.at(-1).percentage<=0.98,`expected micro-nudged percentage > 0.94, got ${updates.at(-1).percentage}`);
 });
+
+test('progress covers async rejected/throwing updateWorker, process exit listener, and SIGKILL capacity escalation',async t=>{
+ reportWorkerProgress(()=>{throw new Error('sync ui error');},{percentage:5});
+ reportWorkerProgress(()=>Promise.reject(new Error('async ui error')),{percentage:5});
+ await new Promise(r=>setImmediate(r));
+
+ // Child that traps SIGTERM so stopForCapacity escalates to SIGKILL after 1s
+ const tmpDir=fs.mkdtempSync(path.join(os.tmpdir(),'tdarr-progress-kill-'));
+ const outputPath=path.join(tmpDir,'cap.mkv');
+ try{
+  const script=`const fs=require('fs');process.on('SIGTERM',()=>{});setTimeout(()=>fs.writeFileSync(process.argv[1],Buffer.alloc(1200)),40);setInterval(()=>{},1000);`;
+  const res=await runLimitedFfmpeg({
+   command:process.execPath,
+   argv:['-e',script,outputPath],
+   durationSec:1,
+   capacity:{outputPath,initialBytes:1000n,stopOnLimit:true,pollMs:10}
+  });
+  assert.ok(res.capacityError && /reached its reserved file-size limit/.test(res.capacityError.message));
+  assert.equal(res.signal,'SIGKILL');
+ }finally{
+  fs.rmSync(tmpDir,{recursive:true,force:true});
+ }
+
+ // Process exit listener cleans up active child
+ const origOnce=process.once;
+ let capturedExit=null;
+ process.once=(ev,fn)=>{
+  if(ev==='exit'){capturedExit=fn;return process;}
+  return origOnce.call(process,ev,fn);
+ };
+ try{
+  const p=runLimitedFfmpeg({command:process.execPath,argv:['-e','setInterval(()=>{},1000);'],durationSec:1});
+  await new Promise(r=>setTimeout(r,50));
+  if(typeof capturedExit==='function')capturedExit();
+  const exitRes=await p;
+  assert.equal(exitRes.signal,'SIGKILL');
+ }finally{
+  process.once=origOnce;
+ }
+
+ // Child stderr + spawn ENOENT error + default prlimit stderr failure
+ const missingRes=await runLimitedFfmpeg({command:'/nonexistent/tdarr-progress-bin',argv:[],durationSec:1});
+ assert.ok(missingRes.error);
+
+ const stderrOut=fixture(t);
+ const stderrRes=await runLimitedFfmpeg({
+  command:process.execPath,
+  argv:['-e','process.stderr.write("sample diagnostic\\n");'],
+  durationSec:1,
+  outputPath:stderrOut
+ });
+ assert.equal(stderrRes.status,0);
+ assert.ok(stderrRes.stderr.includes('sample diagnostic'));
+
+ const prlimitDir=fs.mkdtempSync(path.join(os.tmpdir(),'tdarr-prlimit-'));
+ const prlimitBin=path.join(prlimitDir,'prlimit');
+ fs.writeFileSync(prlimitBin,'#!/usr/bin/env node\nprocess.stderr.write("prlimit denied\\n");process.exit(1);\n');
+ fs.chmodSync(prlimitBin,0o755);
+ const prlimitPath=fixture(t);
+ const prlimitScript=`const fs=require('fs');fs.writeFileSync(process.argv[1],Buffer.alloc(900));setInterval(()=>{},1000);`;
+ const origPath=process.env.PATH;
+ process.env.PATH=`${prlimitDir}${path.delimiter}${origPath}`;
+ try{
+  const prlimitRes=await runLimitedFfmpeg({
+   command:process.execPath,
+   argv:['-e',prlimitScript,prlimitPath],
+   durationSec:1,
+   capacity:{outputPath:prlimitPath,initialBytes:1000n,headroomBytes:500n,chunkBytes:1000n,pollMs:10,grow:async req=>req}
+  });
+  assert.ok(prlimitRes.capacityError && /prlimit denied/.test(prlimitRes.capacityError.message));
+ }finally{
+  process.env.PATH=origPath;
+  fs.rmSync(prlimitDir,{recursive:true,force:true});
+ }
+});

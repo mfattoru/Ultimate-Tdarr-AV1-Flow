@@ -126,3 +126,36 @@ test('nonzero PGS extraction exit remains inconclusive after empty output parsin
   }
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('PGS extraction ignores progress callback errors and parses single-stream progress',async t=>{
+ const bytes=Array.from(src);
+ const tool=makeFfmpegStub(t,`
+const fs=require('node:fs');
+fs.writeSync(1,Buffer.from(${JSON.stringify(bytes)}));
+fs.writeSync(3,'badline\\nout_time_us=1000000\\nprogress=end\\n');
+`);
+ const found=await pgs.extractPgsSegments(tool,'source.mkv',0,4,()=>{throw new Error('ui failed');});
+ assert.equal(found.length,3);
+});
+
+test('PGS extraction enforces max runtime and idle timeout stop callbacks',async t=>{
+ const tool=makeFfmpegStub(t,'setInterval(()=>{},1000);');
+ const origSetTimeout=global.setTimeout;
+ const origClearTimeout=global.clearTimeout;
+ for(const targetMs of [12*60*60*1000,30*60*1000]){
+  global.setTimeout=(fn,ms,...rest)=>{
+   if(ms===targetMs)return origSetTimeout(fn,15,...rest);
+   return origSetTimeout(fn,ms,...rest);
+  };
+  global.clearTimeout=id=>origClearTimeout(id);
+  try{
+   await assert.rejects(
+    pgs.extractPgsSegments(tool,'source.mkv',0),
+    err=>err.processFailure?.timedOut===true
+   );
+  }finally{
+   global.setTimeout=origSetTimeout;
+   global.clearTimeout=origClearTimeout;
+  }
+ }
+});

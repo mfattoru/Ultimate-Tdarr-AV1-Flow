@@ -261,3 +261,46 @@ test('sendDiscordWebhook ignores errors thrown by log callbacks', async t => {
   });
   assert.equal(result.ok, true);
 });
+
+test('sendDiscordWebhook covers socket timeout callback, setTimeout-less retry, omitted write, and generic detail sanitization', async t => {
+  const {sanitizeWebhookDetail} = require('../src/discord_webhook');
+  assert.equal(sanitizeWebhookDetail({}), 'request or URL error');
+  assert.equal(sanitizeWebhookDetail({timedOut: true}), 'request timed out');
+
+  let attempts = 0;
+  t.mock.method(https, 'request', (_target, _options, callback) => {
+    attempts += 1;
+    const req = new EventEmitter();
+    req.destroy = () => {};
+    if (attempts === 1) {
+      req.setTimeout = (_ms, onTimeout) => { setImmediate(onTimeout); };
+      req.write = () => {};
+      req.end = () => {};
+    } else {
+      req.setTimeout = () => {};
+      req.end = () => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        callback(res);
+        res.emit('end');
+      };
+    }
+    return req;
+  });
+
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  global.setTimeout = undefined;
+  global.clearTimeout = undefined;
+  try {
+    const result = await sendDiscordWebhook('https://discord.invalid/hook', '{}', {
+      maxRetries: 2,
+      timeoutMs: 25
+    });
+    assert.equal(result.ok, true);
+    assert.equal(attempts, 2);
+  } finally {
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+  }
+});

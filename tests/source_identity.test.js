@@ -115,3 +115,52 @@ test('hashFileAsync matches hashFilePath, yields across chunks, and reports mono
   assert.equal(updates.at(-1).ratio, 1);
 });
 
+test('source_identity handles empty files, oversized stat guard, and mid-hash file mutations', async t => {
+  const { current } = withFiles(t, Buffer.alloc(0));
+  const emptyEvents = [];
+  const emptyHash = await hashFileAsync(current, { onProgress: info => emptyEvents.push(info) });
+  assert.equal(emptyHash, crypto.createHash('sha256').update(Buffer.alloc(0)).digest('hex'));
+  assert.deepEqual(emptyEvents, [{ bytesRead: 0, totalBytes: 0, ratio: 1 }]);
+
+  // Oversized guard in compareOpenFileToPath
+  const { source, current: nonEmpty } = withFiles(t, Buffer.from('abc'));
+  const fd = fs.openSync(source, 'r');
+  t.after(() => fs.closeSync(fd));
+  const origFstat = fs.fstatSync;
+  t.mock.method(fs, 'fstatSync', (targetFd, opts) => {
+    const st = origFstat.call(fs, targetFd, opts);
+    if (opts?.bigint) {
+      return {
+        isFile: () => true,
+        size: BigInt(Number.MAX_SAFE_INTEGER) + 1n,
+        dev: st.dev,
+        ino: st.ino,
+        mtimeNs: st.mtimeNs,
+        ctimeNs: st.ctimeNs
+      };
+    }
+    return st;
+  });
+  assert.throws(() => compareOpenFileToPath(fd, nonEmpty), /safe positional-read limit/);
+  t.mock.restoreAll();
+
+  // Mid-hash ctimeNs mutation in hashFileAsync
+  let calls = 0;
+  t.mock.method(fs, 'fstatSync', (targetFd, opts) => {
+    const st = origFstat.call(fs, targetFd, opts);
+    calls += 1;
+    if (calls === 2) {
+      return {
+        isFile: () => true,
+        size: st.size,
+        dev: st.dev,
+        ino: st.ino,
+        mtimeNs: st.mtimeNs,
+        ctimeNs: st.ctimeNs + 1n
+      };
+    }
+    return st;
+  });
+  await assert.rejects(hashFileAsync(nonEmpty), /File changed during content verification/);
+});
+
