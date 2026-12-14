@@ -1175,3 +1175,33 @@ Replace the single monolithic engine hash (`__PRECHECK_ENGINE_HASH__`) and candi
 1. **Red Phase:** Write failing tests in `tests/validation.test.js` and `tests/flow.test.js` for the MP4 `best_effort_timestamp` equal-DTS tie fix and fallback CRF logging, plus failing coverage threshold / uncovered path tests across `tests/*.test.js`; run `npm run test:coverage` to observe expected failures.
 2. **Green Phase:** Implement `equalDtsTimes`, `verifySourceDecodeTimestampTies`, and `verifiedDecodeTieSlack` in `src/validation.js`, wire into `scripts/build.py` (alongside the `effectiveQ` log fix), and rebuild `flow.json` via `python3 scripts/build.py`.
 3. **Refactor & Verify:** Update `scripts/run-coverage.js` thresholds to 100%, run `python3 scripts/stage_signatures.py --check-isolation` and `make check` (`build`, `test:coverage`, `git diff --check`) confirming 100% lines and 100% functions across all tracked modules with 0 failures.
+
+---
+
+# 95%+ Branch Coverage Plan
+
+## Change Categorization
+- **Non-Breaking Enhancement (Test & Coverage Gate Addition):**
+  - No API shape changes, data model updates, or production behavior changes in `src/*.js` or `flow.json` (unless an unreachable dead branch is discovered, which would be flagged separately).
+  - Baseline: 100% lines, 100% functions, **82.59% branches** (1421/1722 in LCOV across the 10 modules tracked in `scripts/run-coverage.js`).
+  - Target: **95%+ branch coverage** overall and enforce `--test-coverage-branches=95` in `scripts/run-coverage.js`.
+
+## Files Affected
+- [`scripts/run-coverage.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/run-coverage.js):
+  - Add `--test-coverage-branches=95` threshold.
+- **Test Files (`tests/*.test.js`):** Add targeted unit tests for uncovered branches (fallback defaults, error paths, edge-case guards, optional parameters):
+  - [`tests/source_identity.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/source_identity.test.js) (`src/source_identity.js`: 70.00%, 15 uncovered)
+  - [`tests/reservations.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/reservations.test.js) (`src/reservations.js`: 75.58%, 42 uncovered)
+  - [`tests/progress.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/progress.test.js) (`src/progress.js`: 77.39%, 46 uncovered)
+  - [`tests/quarantine.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/quarantine.test.js) (`src/quarantine.js`: 79.49%, 48 uncovered)
+  - [`tests/audio_timing.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/audio_timing.test.js) (`src/audio_timing.js`: 82.47%, 17 uncovered)
+  - [`tests/precheck_cache.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/precheck_cache.test.js) (`src/precheck_cache.js`: 82.89%, 32 uncovered)
+  - [`tests/pgs.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/pgs.test.js) (`src/pgs.js`: 85.71%, 15 uncovered)
+  - [`tests/validation.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/validation.test.js) (`src/validation.js`: 86.72%, 51 uncovered)
+  - [`tests/subtitle_timing.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/subtitle_timing.test.js) (`src/subtitle_timing.js`: 87.62%, 25 uncovered)
+  - [`tests/discord_webhook.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/discord_webhook.test.js) (`src/discord_webhook.js`: 89.25%, 10 uncovered)
+
+## Step-by-Step Execution Path (TDD)
+1. **Red Phase:** Add `--test-coverage-branches=95` to `scripts/run-coverage.js` and run `npm run test:coverage` to confirm gate fails at 82.59%.
+2. **Green Phase:** Inspect uncovered `BRDA` lines per module and add unit tests across the 10 `tests/*.test.js` files until overall branch coverage reaches >=95% (targeting ~95%+ per module).
+3. **Verify:** Run `make check` (`build`, `test:coverage` with 100% lines / 100% functions / 95%+ branches, `git diff --check`).

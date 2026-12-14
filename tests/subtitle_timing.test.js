@@ -419,3 +419,72 @@ test('validateCopiedSubtitlePackets rejects increased or empty output counts and
   global.runTimelineProcess=origRun;
  }
 });
+
+test('subtitle timing covers precheck limits, hex/line parsing edges, ASS reconstruction defaults, and cue validation branches',async()=>{
+ const crypto=require('node:crypto');
+ const {
+  createSubtitleTimingPrecheck,parseSubtitlePacketLine,readSubtitlePackets,
+  reconstructAssSubtitleFile,validateCopiedSubtitlePackets,
+  getSubtitleTimelineFilterOptions,filterSubtitleScanDiagnostics
+ }=require('../src/subtitle_timing');
+ const toHexDump=text=>{
+  const buf=Buffer.from(text,'utf8');
+  const hex=Array.from(buf,b=>b.toString(16).padStart(2,'0')).join(' ');
+  return `\\n00000000: ${hex}  preview\\n`;
+ };
+ const sha=text=>'SHA256:'+crypto.createHash('sha256').update(text,'utf8').digest('hex');
+
+ assert.throws(()=>createSubtitleTimingPrecheck(-1),/Invalid subtitle repair limit/);
+ const pre=createSubtitleTimingPrecheck(0.5);
+ pre.push(null);
+ assert.equal(pre.finish().missingPts,1);
+
+ assert.equal(parseSubtitlePacketLine(null),null);
+ const noCommaPayload='nocommacue';
+ const parsedNoComma=parseSubtitlePacketLine(`badentry|pts_time=1.0|data_hash=${sha(noCommaPayload)}|data=${toHexDump(noCommaPayload)}`);
+ assert.equal(parsedNoComma.payloadHash,sha(noCommaPayload));
+ const emptyDataHash=parseSubtitlePacketLine('pts_time=1.0|data_hash=');
+ assert.equal(emptyDataHash.payloadHash,'');
+ const shortCue='1,0,Default';
+ const parsedShort=parseSubtitlePacketLine(`pts_time=1.0|duration_time=0|data_hash=${sha(shortCue)}|data=${toHexDump(shortCue)}`);
+ assert.equal(parsedShort.isZeroDurationEmptyCue,undefined);
+
+ assert.throws(()=>reconstructAssSubtitleFile({streams:[{extradata:'00000000: ZZZZ  bad'}],packets:[]}),/Invalid FFprobe hex dump/);
+
+ const origRun=global.runTimelineProcess;
+ global.runTimelineProcess=async(_bin,_argv,onLine)=>{
+  onLine('pts_time=0.001|dts_time=0.001|duration_time=0.100|data_hash=SHA256:'+'a'.repeat(64));
+  onLine('pts_time=0.002|dts_time=0.002|duration_time=0.100|data_hash=SHA256:'+'a'.repeat(64));
+ };
+ try{
+  const pkts=await readSubtitlePackets('ffprobe','/nonexistent/file.mkv',0,()=>{},10);
+  assert.equal(pkts.length,2);
+ }finally{
+  global.runTimelineProcess=origRun;
+ }
+
+ const headerNoEvents='[Script Info]\nTitle: Test';
+ const headerHex=toHexDump(headerNoEvents).replace(/\\n/g,'\n');
+ const pktPayload='abc,0,Default,,0,0,0,,Hello';
+ const pktHex=toHexDump(pktPayload).replace(/\\n/g,'\n');
+ const ass=reconstructAssSubtitleFile({
+  streams:[{extradata:headerHex,extradata_hash:sha(headerNoEvents)}],
+  packets:[{pts_time:'1.0',duration_time:'N/A',data:pktHex,data_hash:sha(pktPayload)}]
+ });
+ assert.ok(ass.includes('[Events]'));
+ assert.ok(ass.includes('Dialogue: 0,0:00:01.00,0:00:01.00,Default,,0,0,0,,Hello'));
+
+ // Bucket tie-breaking, unmatched output cue, zero durations, and non-monotonic output DTS
+ const cueA={pts:2,dts:2,duration:0,payloadHash:'SHA256:'+'a'.repeat(64),cueHash:'SHA256:'+'1'.repeat(64)};
+ const cueB={pts:1,dts:1,duration:0,payloadHash:'SHA256:'+'b'.repeat(64),cueHash:'SHA256:'+'1'.repeat(64)};
+ const cueC={pts:1,dts:1,duration:0,payloadHash:'SHA256:'+'c'.repeat(64),cueHash:'SHA256:'+'2'.repeat(64)};
+ assert.throws(()=>validateCopiedSubtitlePackets([cueA,cueB],[cueC],0,0.5),/packet count changed/);
+ assert.throws(()=>validateCopiedSubtitlePackets(
+  [{pts:1,dts:1,duration:0,payloadHash:'SHA256:'+'a'.repeat(64)},{pts:2,dts:2,duration:0,payloadHash:'SHA256:'+'b'.repeat(64)}],
+  [{pts:1,dts:1.2,duration:0,payloadHash:'SHA256:'+'a'.repeat(64)},{pts:2,dts:1.1,duration:0,payloadHash:'SHA256:'+'b'.repeat(64)}],
+  0,0.5
+ ),/output DTS is not monotonic/);
+
+ assert.deepEqual(getSubtitleTimelineFilterOptions(null,null),{ignoreEmptySubtitleMaxBytes:0});
+ assert.equal(filterSubtitleScanDiagnostics('[png @ 0x1234] warn',[{codec_name:'png'}]),'');
+});

@@ -435,3 +435,173 @@ test('quarantine covers invalid stageSignatures, 0-byte hash, mid-hash mutation,
     /Invalid quarantine directory/
   );
 });
+
+
+test('quarantine covers path/hash/stageSignature guards, safeReport truncation, hash throttling/EOF, and EXDEV/rollback errors', async t => {
+  const fixture = makeFixture(t);
+  const candPath = makeCandidate(fixture, 'edge');
+  const fileAsDir = path.join(fixture.base, 'file-as-dir');
+  fs.writeFileSync(fileAsDir, 'x');
+
+  await assert.rejects(findQuarantineCandidate({ root: 'relative', sourcePath: fixture.sourcePath, libraryRoots: [fixture.library] }), /absolute existing directory/);
+  await assert.rejects(findQuarantineCandidate({ root: fileAsDir, sourcePath: fixture.sourcePath, libraryRoots: [fixture.library] }), /must be a directory/);
+  await assert.rejects(findQuarantineCandidate({ root: fixture.cache, sourcePath: fixture.sourcePath, libraryRoots: null }), /library folder is unavailable/);
+  await assert.rejects(findQuarantineCandidate({ root: fixture.cache, sourcePath: fixture.sourcePath, libraryRoots: [fileAsDir] }), /not a directory/);
+  await assert.rejects(findQuarantineCandidate({ root: fixture.cache, sourcePath: 'relative', libraryRoots: [fixture.library] }), /must be absolute/);
+  await assert.rejects(findQuarantineCandidate({ root: fixture.cache, sourcePath: fixture.library, libraryRoots: [fixture.library] }), /regular file/);
+
+  await assert.rejects(store(fixture, candPath, { stageSignatures: { unknown: 'a'.repeat(64) } }), /Unknown quarantine stageSignatures/);
+  await assert.rejects(store(fixture, candPath, { sourceHash: 'bad' }), /Invalid quarantine source hash/);
+  await assert.rejects(store(fixture, 'relative'), /candidate path must be absolute/);
+
+  // safeReport circular object & oversized report without failure fields
+  const circular = {};
+  circular.self = circular;
+  const circEntry = await store(fixture, candPath, { validationReport: circular, stageSignatures: { encode: null } });
+  assert.equal(circEntry.validationReport.outcome, 'inconclusive');
+  assert.equal(circEntry.stageSignatures, null);
+
+  const hugeReport = { big: 'x'.repeat(40000) };
+  const hugeEntry = await store(fixture, makeCandidate(fixture, 'huge'), { validationReport: hugeReport });
+  assert.equal(hugeEntry.validationReport.truncated, true);
+
+  // updateQuarantineFailure entry mismatch & removeQuarantineCandidate unlink error
+  await assert.rejects(updateQuarantineFailure(null, {}), /Invalid quarantine entry handle/);
+  await assert.rejects(updateQuarantineFailure({ ...hugeEntry, manifestPath: '/wrong/path.json' }, {}), /do not match their identifier/);
+  await assert.rejects(updateQuarantineFailure({ ...hugeEntry, sourceHash: '0'.repeat(64) }, {}), /no longer matches its manifest/);
+
+  fs.mkdirSync(`${hugeEntry.candidatePath}.prechecks.gz`);
+  await assert.rejects(removeQuarantineCandidate(hugeEntry));
+  fs.rmdirSync(`${hugeEntry.candidatePath}.prechecks.gz`);
+  await removeQuarantineCandidate(hugeEntry);
+  await removeQuarantineCandidate(circEntry);
+
+  // findQuarantineCandidate with minIntervalMs throttling & invalid sourceHash
+  await store(fixture, makeCandidate(fixture, 'throttle'));
+  await assert.rejects(findQuarantineCandidate({ root: fixture.cache, sourcePath: fixture.sourcePath, sourceHash: 'bad', libraryRoots: [fixture.library] }), /Invalid source SHA-256/);
+  const found = await findQuarantineCandidate({
+    root: fixture.cache,
+    sourcePath: fixture.sourcePath,
+    libraryRoots: [fixture.library],
+    minIntervalMs: 60000,
+    onProgress: () => {}
+  });
+  assert.ok(found);
+  await removeQuarantineCandidate(found);
+
+  // Early EOF in quarantineHashFile
+  const eofCand = makeCandidate(fixture, 'eof');
+  t.mock.method(fs, 'readSync', () => 0);
+  await assert.rejects(store(fixture, eofCand), /changed or ended during hashing/);
+  t.mock.restoreAll();
+
+  // EXDEV without reserveCapacity
+  const exdevCand = makeCandidate(fixture, 'exdev');
+  const origRename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === fs.realpathSync(exdevCand)) {
+      const err = new Error('EXDEV');
+      err.code = 'EXDEV';
+      throw err;
+    }
+    return origRename.call(fs, from, to);
+  });
+  await assert.rejects(store(fixture, exdevCand), /requires the reservation ledger/);
+  t.mock.restoreAll();
+
+  // Rollback rename failure after moved = true
+  const rbCand = makeCandidate(fixture, 'rollback');
+  let renameCount = 0;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    renameCount += 1;
+    if (renameCount === 1) return origRename.call(fs, from, to);
+    throw new Error('rollback rename failed');
+  });
+  await assert.rejects(store(fixture, rbCand), /candidate remains at/);
+  t.mock.restoreAll();
+});
+
+
+test('quarantine covers symlink directory/candidate checks, sourceHash drift, and copy verification failure', async t => {
+  const fixture = makeFixture(t);
+  const realDir = path.join(fixture.base, 'real-q');
+  fs.mkdirSync(realDir);
+  const symCache = path.join(fixture.base, 'sym-cache');
+  fs.mkdirSync(symCache);
+  fs.symlinkSync(realDir, path.join(symCache, 'tdarr-av1-quarantine'));
+  await assert.rejects(
+    store({ ...fixture, cache: symCache }, makeCandidate(fixture, 'symdir')),
+    /not a regular directory/
+  );
+
+  // sourceHash mismatch before storage
+  await assert.rejects(
+    store(fixture, makeCandidate(fixture, 'hashdrift'), { sourceHash: '0'.repeat(64) }),
+    /Source SHA-256 changed/
+  );
+
+  // Symlink candidate & bad manifest fields skipped during findQuarantineCandidate
+  const validEntry = await store(fixture, makeCandidate(fixture, 'symcand'));
+  const origBytes = fs.readFileSync(validEntry.candidatePath);
+  const targetFile = path.join(fixture.base, 'target.mkv');
+  fs.writeFileSync(targetFile, origBytes);
+  fs.unlinkSync(validEntry.candidatePath);
+  fs.symlinkSync(targetFile, validEntry.candidatePath);
+  assert.equal(await findQuarantineCandidate({ root: fixture.cache, sourcePath: fixture.sourcePath, libraryRoots: [fixture.library] }), null);
+
+  // Restore valid file, then test updateQuarantineFailure rename failure
+  fs.unlinkSync(validEntry.candidatePath);
+  fs.writeFileSync(validEntry.candidatePath, origBytes);
+  const origRename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', () => { throw new Error('manifest rename failed'); });
+  await assert.rejects(updateQuarantineFailure(validEntry, { outcome: 'rejected' }), /manifest rename failed/);
+  t.mock.restoreAll();
+  await removeQuarantineCandidate(validEntry);
+
+  // EXDEV copy hash mismatch
+  global.reserveCapacity = reserveCapacity;
+  global.releaseCapacity = releaseCapacity;
+  t.after(() => { delete global.reserveCapacity; delete global.releaseCapacity; });
+  const xCand = makeCandidate(fixture, 'xcopy');
+  const origStatSync = fs.statSync;
+  const realXCand = fs.realpathSync(xCand);
+  const realQDir = fs.realpathSync(path.join(fixture.cache, 'tdarr-av1-quarantine'));
+  t.mock.method(fs, 'statSync', (target, opts) => {
+    const st = origStatSync.call(fs, target, opts);
+    if (opts?.bigint && target === realXCand) return { ...st, dev: 111n, isFile: () => true, isDirectory: () => false };
+    if (opts?.bigint && target === realQDir) return { ...st, dev: 222n, isFile: () => false, isDirectory: () => true };
+    return st;
+  });
+  t.mock.method(fs, 'copyFileSync', (_src, dst) => { fs.writeFileSync(dst, 'corrupted-copy'); });
+  await assert.rejects(store(fixture, xCand), /failed SHA-256 verification/);
+  t.mock.restoreAll();
+});
+
+
+test('quarantine covers oversized manifest skip and successful EXDEV copy with progress', async t => {
+  const fixture = makeFixture(t);
+  const qDir = path.join(fixture.cache, 'tdarr-av1-quarantine');
+  fs.mkdirSync(qDir, { recursive: true });
+  const sourceKey = require('node:crypto').createHash('sha256').update(fs.realpathSync(fixture.sourcePath)).digest('hex');
+  const oversizedId = `${sourceKey}-${'a'.repeat(64)}-${'b'.repeat(24)}`;
+  fs.writeFileSync(path.join(qDir, `${oversizedId}.json`), 'x'.repeat(70000));
+  assert.equal(await findQuarantineCandidate({ root: fixture.cache, sourcePath: fixture.sourcePath, libraryRoots: [fixture.library] }), null);
+
+  global.reserveCapacity = reserveCapacity;
+  global.releaseCapacity = releaseCapacity;
+  t.after(() => { delete global.reserveCapacity; delete global.releaseCapacity; });
+  const xCand = makeCandidate(fixture, 'xcopy-ok');
+  const origStatSync = fs.statSync;
+  const realXCand = fs.realpathSync(xCand);
+  const realQDir = fs.realpathSync(qDir);
+  t.mock.method(fs, 'statSync', (target, opts) => {
+    const st = origStatSync.call(fs, target, opts);
+    if (opts?.bigint && target === realXCand) return { ...st, dev: 111n, isFile: () => true, isDirectory: () => false };
+    if (opts?.bigint && target === realQDir) return { ...st, dev: 222n, isFile: () => false, isDirectory: () => true };
+    return st;
+  });
+  const entry = await store(fixture, xCand, { onProgress: () => {} });
+  assert.ok(entry.id);
+  t.mock.restoreAll();
+  await removeQuarantineCandidate(entry);
+});

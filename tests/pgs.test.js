@@ -159,3 +159,47 @@ test('PGS extraction enforces max runtime and idle timeout stop callbacks',async
   }
  }
 });
+
+test('PGS covers reservation child hooks, batch empty/invalid inputs, DTS/comparison validation, and non-process extraction errors',async t=>{
+ assert.throws(()=>pgs.comparePgsSegments(null,[]),/unavailable/);
+ assert.throws(()=>pgs.comparePgsSegments([],[],NaN),/Invalid PGS timestamp comparison/);
+ assert.throws(()=>pgs.comparePgsSegments([],[],0,-1),/Invalid PGS timestamp comparison/);
+ assert.throws(()=>pgs.comparePgsSegments([{pts:90000,dts:90000,type:0x16,hash:'a'}],[{pts:90000,dts:0,type:0x16,hash:'a'}],0),/decode timestamp differs/);
+ assert.throws(()=>pgs.comparePgsSegments([{pts:90000,dts:90000,type:0x16,hash:'a'}],[{pts:90000,dts:180000,type:0x16,hash:'a'}],0),/decode timestamp differs/);
+
+ await assert.rejects(pgs.extractPgsSegmentsBatch('ffmpeg','a.mkv',[-1]),/Invalid PGS stream index list/);
+ const emptyMap=await pgs.extractPgsSegmentsBatch('ffmpeg','a.mkv',[]);
+ assert.equal(emptyMap.size,0);
+ await assert.rejects(pgs.verifyPgsSegmentsBatch('ffmpeg','a.mkv','b.mkv',[[-1,0]]),/Invalid PGS stream pair list/);
+ await pgs.verifyPgsSegmentsBatch('ffmpeg','a.mkv','b.mkv',[]);
+
+ const tracked=[];const untracked=[];const terminated=[];
+ global.trackReservationChild=p=>tracked.push(p);
+ global.untrackReservationChild=p=>untracked.push(p);
+ global.terminateReservationChild=(p,sig)=>{terminated.push(sig);p.kill(sig);};
+ t.after(()=>{
+  delete global.trackReservationChild;
+  delete global.untrackReservationChild;
+  delete global.terminateReservationChild;
+ });
+
+ const truncatedTool=makeFfmpegStub(t,"const fd=process.argv.includes('pipe:4')?4:1;require('node:fs').writeSync(fd,Buffer.from([0x50,0x47,0,0,0,0,0,0,0,0,0x16,0,5,1]));");
+ await assert.rejects(pgs.verifyPgsSegments(truncatedTool,'source.mkv','out.mkv',0,0,0),err=>err.validation?.code==='pgs_measurement_unavailable');
+ await assert.rejects(pgs.verifyPgsSegmentsBatch(truncatedTool,'source.mkv','out.mkv',[[0,0]],0),err=>err.validation?.code==='pgs_measurement_unavailable');
+ const badHeaderTool=makeFfmpegStub(t,"process.stdout.write(Buffer.from('BADHEADER12345'));");
+ await assert.rejects(pgs.extractPgsSegments(badHeaderTool,'source.mkv',0));
+ assert.ok(tracked.length>=3);
+ assert.ok(untracked.length>=3);
+ assert.ok(terminated.includes('SIGKILL'));
+});
+
+
+test('PGS covers zero duration progress ratio and batch extraction error with nonzero exit',async t=>{
+ const tool=makeFfmpegStub(t,`
+const fs=require('node:fs');
+fs.writeSync(3,'out_time_us=1000000\\nprogress=end\\n');
+fs.writeSync(4,Buffer.from('BADHEADER12345'));
+process.exitCode=1;
+`);
+ await assert.rejects(pgs.extractPgsSegmentsBatch(tool,'source.mkv',[0],0,()=>{}));
+});

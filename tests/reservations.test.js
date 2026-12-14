@@ -312,3 +312,175 @@ test('termination signal handler cleans tracked children and job workspaces befo
     await releaseCapacity(owner);
   }
 });
+
+test('reservations cover validation guards, ledger corruption, child termination edges, and grow/RAM errors', async t => {
+  const dir=fixture(t);
+  const filePath=path.join(dir,'not-a-dir');
+  fs.writeFileSync(filePath,'x');
+
+  await assert.rejects(reserveCapacity({root:'relative',candidate:dir,bytes:1n}),/absolute existing directory/);
+  await assert.rejects(reserveCapacity({root:filePath,candidate:dir,bytes:1n}),/must be a directory/);
+  await assert.rejects(reserveCapacity({root:dir,candidate:'relative',bytes:1n}),/Candidate must be an absolute/);
+  await assert.rejects(reserveCapacity({root:dir,candidate:filePath,bytes:1n}),/Candidate must be a directory/);
+  await assert.rejects(reserveCapacity({root:dir,candidate:dir,bytes:1n,timeoutMs:-1}),/Invalid reservation lock/);
+
+  await assert.rejects(registerReservationWorkspace(null,dir),/Invalid reservation handle/);
+  await assert.rejects(heartbeatCapacityReservation(null),/Invalid reservation handle/);
+  await assert.rejects(growCapacityReservation(null,2n),/Invalid reservation handle/);
+  await assert.rejects(releaseCapacity(null),/Invalid reservation handle/);
+
+  // Child tracking/termination edge cases
+  trackReservationChild(null);
+  untrackReservationChild(null);
+  terminateReservationChild(null);
+  terminateReservationChild({pid:99999999,kill(){}});
+
+  // Invalid ledger directory
+  const badRoot=fixture(t);
+  fs.writeFileSync(path.join(badRoot,'.tdarr-av1-reservations'),'not-dir');
+  await assert.rejects(reserveCapacity(options(badRoot,10n)),/Invalid reservation ledger/);
+
+  // Valid owner + workspace/heartbeat/grow/release guards
+  const owner=await reserveCapacity(options(dir,100n));
+  const nonJobWs=path.join(dir,'other-dir');
+  fs.mkdirSync(nonJobWs);
+  await assert.rejects(registerReservationWorkspace(owner,'relative'),/absolute directory/);
+  await assert.rejects(registerReservationWorkspace(owner,nonJobWs),/job-owned tdarr-av1/);
+  const outsideWs=path.join(fixture(t),'tdarr-av1-outside');
+  fs.mkdirSync(outsideWs);
+  await assert.rejects(registerReservationWorkspace(owner,outsideWs),/directly inside the reserved cache/);
+  await assert.rejects(registerReservationWorkspace({...owner,token:'0'.repeat(48)},path.join(dir,'tdarr-av1-ok')),/ENOENT|owner mismatch/);
+
+  const okWs=path.join(dir,'tdarr-av1-ok');
+  fs.mkdirSync(okWs);
+  await assert.rejects(registerReservationWorkspace({...owner,token:'0'.repeat(48)},okWs),/owner mismatch/);
+  await assert.rejects(heartbeatCapacityReservation({...owner,token:'0'.repeat(48)}),/owner mismatch/);
+  await assert.rejects(growCapacityReservation({...owner,token:'0'.repeat(48)},200n),/owner mismatch/);
+  await assert.rejects(growCapacityReservation(owner,10n,20n),/usedBytes cannot exceed requiredBytes/);
+  assert.equal(await growCapacityReservation(owner,50n),100n);
+
+  // Version 2 record heartbeat rejection + grow v2 compatibility
+  const ledger=path.join(dir,'.tdarr-av1-reservations');
+  const recPath=path.join(ledger,`${owner.id}.json`);
+  const rec=JSON.parse(fs.readFileSync(recPath,'utf8'));
+  fs.writeFileSync(recPath,JSON.stringify({...rec,version:2}));
+  await assert.rejects(heartbeatCapacityReservation(owner),/current lease record/);
+
+  // Sibling reservation + RAM grow failure paths
+  const sibling=await reserveCapacity({...options(dir,50n),floorBytes:20n,systemRamFloorBytes:30n});
+  const origStatfs=fs.statfsSync;
+  const origReadFile=fs.readFileSync;
+  fs.statfsSync=()=>({bavail:1000000n,bsize:4096n,type:16914836n});
+  try {
+    await assert.rejects(growCapacityReservation(owner,200n,0n,{marginBytes:0n}),/filesystem class changed/);
+    fs.writeFileSync(recPath,JSON.stringify({...rec,version:2,spaceClass:'ram'}));
+    fs.readFileSync=(p,enc)=>{
+      if(p==='/proc/meminfo') return 'MemTotal: 1000 kB\n';
+      return origReadFile.call(fs,p,enc);
+    };
+    await assert.rejects(growCapacityReservation(owner,200n,0n,{marginBytes:0n}),/cannot determine system RAM/);
+    fs.readFileSync=(p,enc)=>{
+      if(p==='/proc/meminfo') return 'MemAvailable: 999999999 kB\n';
+      return origReadFile.call(fs,p,enc);
+    };
+    assert.equal(await growCapacityReservation(owner,200n,0n,{marginBytes:0n}),200n);
+  } finally {
+    fs.statfsSync=origStatfs;
+    fs.readFileSync=origReadFile;
+  }
+
+  // Symlink workspace ignored during SIGTERM cleanup
+  const symWs=path.join(dir,'tdarr-av1-sym');
+  fs.symlinkSync(okWs,symWs);
+  fs.writeFileSync(recPath,JSON.stringify({...rec,workspace:symWs}));
+  await releaseCapacity(sibling);
+  await releaseCapacity(owner);
+});
+
+
+test('reservations cover invalid statfs, device change, insufficient disk/RAM on grow', async t => {
+  const dir=fixture(t);
+  const origStatfs=fs.statfsSync;
+  fs.statfsSync=()=>({bavail:-1n,bsize:4096n,type:0n});
+  try {
+    await assert.rejects(reserveCapacity(options(dir,10n)),/Cannot determine available capacity/);
+  } finally { fs.statfsSync=origStatfs; }
+
+  const owner=await reserveCapacity(options(dir,10n));
+  const origStat=fs.statSync;
+  fs.statSync=(target,opts)=>{
+    const st=origStat.call(fs,target,opts);
+    if(opts?.bigint && target===fs.realpathSync(dir)) return {...st,dev:st.dev+99n,isDirectory:()=>true};
+    return st;
+  };
+  try {
+    await assert.rejects(growCapacityReservation(owner,20n,0n,{marginBytes:0n}),/device changed/);
+  } finally { fs.statSync=origStat; }
+
+  fs.statfsSync=()=>({bavail:-1n,bsize:4096n,type:0n});
+  try {
+    await assert.rejects(growCapacityReservation(owner,20n,0n,{marginBytes:0n}),/Cannot determine available capacity for reservation growth/);
+  } finally { fs.statfsSync=origStatfs; }
+
+  fs.statfsSync=()=>({bavail:0n,bsize:4096n,type:0n});
+  try {
+    await assert.rejects(growCapacityReservation(owner,20n,0n,{marginBytes:0n}),/Insufficient available capacity to grow reservation/);
+  } finally { fs.statfsSync=origStatfs; }
+
+  const ledger=path.join(dir,'.tdarr-av1-reservations');
+  const recPath=path.join(ledger,`${owner.id}.json`);
+  const rec=JSON.parse(fs.readFileSync(recPath,'utf8'));
+  fs.writeFileSync(recPath,JSON.stringify({...rec,spaceClass:'ram'}));
+  const origReadFile=fs.readFileSync;
+  fs.statfsSync=()=>({bavail:100000n,bsize:4096n,type:16914836n});
+  fs.readFileSync=(p,enc)=>p==='/proc/meminfo'?'MemAvailable: 1 kB\n':origReadFile.call(fs,p,enc);
+  try {
+    await assert.rejects(growCapacityReservation(owner,100000n,0n,{marginBytes:0n}),/Insufficient available system RAM to grow reservation/);
+  } finally {
+    fs.statfsSync=origStatfs;
+    fs.readFileSync=origReadFile;
+  }
+  await releaseCapacity(owner);
+});
+
+
+test('reservations cover dead-PID stale reclaim and sibling floor/systemRamFloor propagation on grow', async t => {
+  const dir=fixture(t);
+  const ledger=path.join(dir,'.tdarr-av1-reservations');
+  fs.mkdirSync(ledger);
+  const deadId='a'.repeat(48);
+  const deadWs=path.join(dir,'tdarr-av1-dead');
+  fs.mkdirSync(deadWs);
+  fs.writeFileSync(path.join(ledger,`${deadId}.json`),JSON.stringify({
+    version:3,token:'b'.repeat(48),device:'1',spaceClass:'disk',candidate:dir,
+    bytes:'10',floorBytes:'0',systemRamFloorBytes:'0',
+    heartbeatAt:'2000-01-01T00:00:00.000Z',pid:99999999,
+    host:process.env.TDARR_RESERVATION_HOST_ID || require('node:os').hostname(),
+    workspace:deadWs
+  }));
+
+  const owner=await reserveCapacity({...options(dir,10n),floorBytes:5n,systemRamFloorBytes:5n});
+  assert.equal(fs.existsSync(deadWs),false);
+
+  const sib=await reserveCapacity({...options(dir,10n),floorBytes:50n,systemRamFloorBytes:60n});
+  assert.equal(await growCapacityReservation(owner,20n,0n,{marginBytes:0n}),20n);
+  await releaseCapacity(sib);
+  await releaseCapacity(owner);
+});
+
+
+test('reservations cover non-file record rejection and legacy v2 disk spaceClass fallback', async t => {
+  const dir=fixture(t);
+  const ledger=path.join(dir,'.tdarr-av1-reservations');
+  fs.mkdirSync(ledger);
+  const v2Id='c'.repeat(48);
+  fs.writeFileSync(path.join(ledger,`${v2Id}.json`),JSON.stringify({
+    version:2,token:'d'.repeat(48),device:'1',candidate:dir,bytes:'10',floorBytes:'0'
+  }));
+  const owner=await reserveCapacity(options(dir,10n));
+  await releaseCapacity(owner);
+
+  const dirRecord=path.join(ledger,`${'e'.repeat(48)}.json`);
+  fs.mkdirSync(dirRecord);
+  await assert.rejects(reserveCapacity(options(dir,10n)),/Not a file/);
+});

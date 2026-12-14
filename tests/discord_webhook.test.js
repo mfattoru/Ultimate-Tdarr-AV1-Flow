@@ -304,3 +304,63 @@ test('sendDiscordWebhook covers socket timeout callback, setTimeout-less retry, 
     global.clearTimeout = origClearTimeout;
   }
 });
+
+test('sendDiscordWebhook covers malformed 429 JSON, non-alphanumeric error codes, throwing destroy, and NaN retryDelayMs', async t => {
+  const {sanitizeWebhookDetail} = require('../src/discord_webhook');
+  assert.equal(sanitizeWebhookDetail({reason: 'missing_webhook'}), 'TDARR_DISCORD_WEBHOOK is not configured');
+
+  let mode = 0;
+  t.mock.method(https, 'request', (_target, _options, callback) => {
+    mode += 1;
+    if (mode === 1) {
+      const err = new Error('sync fail');
+      err.code = 'ECONNRESET';
+      throw err;
+    }
+    const req = new EventEmitter();
+    req.destroy = () => { throw new Error('destroy failed'); };
+    req.setTimeout = (_ms, onTimeout) => {
+      if (mode === 2) setImmediate(onTimeout);
+    };
+    req.write = () => {};
+    req.end = () => {
+      if (mode === 2) return;
+      if (mode === 3) {
+        const res = new EventEmitter();
+        res.statusCode = 429;
+        callback(res);
+        res.emit('data', Buffer.from('{bad json'));
+        res.emit('end');
+        return;
+      }
+      if (mode === 4) {
+        const res = new EventEmitter();
+        res.statusCode = 0;
+        callback(res);
+        const err = new Error('stream reset');
+        err.code = 'bad-code';
+        res.emit('error', err);
+        res.emit('end');
+        return;
+      }
+      const err = new Error('req reset');
+      err.code = 'bad-code';
+      req.emit('error', err);
+    };
+    return req;
+  });
+
+  const syncErr = await sendDiscordWebhook('https://discord.invalid/hook', '{}', { maxRetries: 1 });
+  assert.equal(syncErr.ok, false);
+  assert.equal(syncErr.code, 'ECONNRESET');
+
+  const retryResult = await sendDiscordWebhook('https://discord.invalid/hook', '{}', {
+    maxRetries: 4,
+    timeoutMs: 5,
+    maxRetryDelayMs: 2,
+    maxTotalWaitMs: 50,
+    retryDelayMs: () => NaN
+  });
+  assert.equal(retryResult.ok, false);
+  assert.equal(retryResult.attempts, 4);
+});

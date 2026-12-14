@@ -712,3 +712,134 @@ test('validation covers remaining edge branches (invalid timeline target, suffix
   assert.equal(swNullMux.report.outcome,'recovered');
   assert.equal(swNullMux.report.recoveries[0].code,'timestamp_isolated_decode');
 });
+
+
+test('validation covers remaining edge branches (diagnostics, stageLogger, decode-tie windows, attachments, and batch timeline edges)', async () => {
+  const {
+    newValidationReport, validationStage, isVerificationInfrastructureDiagnostic,
+    validateRetainedAttachments, verifyTimestampIsolatedVideo, verifyCandidateDecodes,
+    verifySourceDecodeTimestampTies, measureStreamTimelinesBatch
+  } = require('../src/validation');
+
+  assert.equal(isVerificationInfrastructureDiagnostic(null), false);
+
+  // stageLogger throwing on start and finally + original file changed message
+  const report = newValidationReport();
+  report.stageLogger = () => { throw new Error('logger failed'); };
+  await assert.rejects(
+    validationStage(report, 'source_check', async () => {
+      throw new Error('Original library file changed during processing');
+    }),
+    err => err.validation?.code === 'source_changed'
+  );
+
+  // verifySourceDecodeTimestampTies edge cases (empty, >4, startSec === 0, N/A, far frame)
+  assert.equal(await verifySourceDecodeTimestampTies('ffprobe', 'a.mkv', 0, [], async () => {}), 0);
+  assert.equal(await verifySourceDecodeTimestampTies('ffprobe', 'a.mkv', 0, [1, 2, 3, 4, 5], async () => {}), 0);
+  const tieCount = await verifySourceDecodeTimestampTies('ffprobe', 'a.mkv', 0, [1.5], async (_bin, argv, onLine) => {
+    assert.equal(argv[argv.indexOf('-read_intervals') + 1], '%4.500');
+    onLine(null);
+    onLine('other=1');
+    onLine('best_effort_timestamp_time=N/A|pts_time=N/A');
+    onLine('best_effort_timestamp_time=10.000|pts_time=10.000');
+    onLine('best_effort_timestamp_time=1.500|pts_time=1.500');
+    onLine('best_effort_timestamp_time=1.500|pts_time=1.500');
+  });
+  assert.equal(tieCount, 1);
+
+  // validateRetainedAttachments error paths
+  assert.throws(() => validateRetainedAttachments(null, [], []), /unavailable/);
+  assert.throws(() => validateRetainedAttachments([], [], [0]), /unavailable for verification/);
+  assert.throws(() => validateRetainedAttachments(
+    [{ codec_type: 'attachment', index: 0, extradata_hash: 'bad' }],
+    [{ codec_type: 'attachment', index: 0, extradata_hash: 'SHA256:' + 'a'.repeat(64) }],
+    [0]
+  ), /payload hash unavailable/);
+  validateRetainedAttachments(
+    [{ codec_type: 'attachment', index: 0, extradata_hash: 'SHA256:' + 'a'.repeat(64) }],
+    [{ codec_type: 'attachment', index: 0, extradata_hash: 'SHA256:' + 'a'.repeat(64) }],
+    [0]
+  );
+
+  // verifyTimestampIsolatedVideo invalid expectedFrames & throwing onProgress
+  await assert.rejects(verifyTimestampIsolatedVideo({ ffmpeg: 'ffmpeg', input: 'a.mkv', index: 0, threads: 1, expectedFrames: 0, runProcess: async () => '' }), /Expected decoded frame count/);
+  await verifyTimestampIsolatedVideo({
+    ffmpeg: 'ffmpeg',
+    input: 'a.mkv',
+    index: 0,
+    threads: 1,
+    expectedFrames: 1,
+    onProgress: () => { throw new Error('ui'); },
+    runProcess: async (_bin, _argv, onLine) => {
+      onLine('frame=1');
+      onLine('fps=24.5');
+      onLine('progress=end');
+      return '';
+    }
+  });
+
+  // verifyCandidateDecodes: proactive timestamp-isolated failure + handleNullMuxTimestamp retry failure
+  await assert.rejects(verifyCandidateDecodes({
+    report: newValidationReport(),
+    candidatePacketTimestampsVerified: true,
+    proactiveTimestampIsolated: true,
+    runVideo: async () => { throw new Error('isolated failed'); },
+    runAudio: async () => '',
+    checkSource: async () => '',
+    isCorruption: () => () => false
+  }), err => err.validation?.code === 'decode_unverified');
+
+  await assert.rejects(verifyCandidateDecodes({
+    report: newValidationReport(),
+    canUseQsv: true,
+    candidatePacketTimestampsVerified: true,
+    runVideo: async mode => {
+      if (mode === 'qsv') throw new Error('[null @ 0x1] Application provided invalid, non monotonically increasing dts to muxer');
+      throw new Error('retry failed');
+    },
+    runAudio: async () => '',
+    checkSource: async () => '',
+    isCorruption: () => () => false
+  }), err => err.validation?.code === 'decode_unverified');
+
+  // measureStreamTimelinesBatch: empty targets, single subtitle with ignoreEmptySubtitleMaxBytes,
+  // bitmap growth (>8192 packets), backward DTS, nonexistent file durationHint progress, and audio all-missing
+  assert.equal((await measureStreamTimelinesBatch('ffprobe', 'a.mkv', [], async () => {})).size, 0);
+
+  const subRes = await measureStreamTimelinesBatch(
+    'ffprobe',
+    '/nonexistent/a.mkv',
+    [{ index: 2, type: 'subtitle', ignoreEmptySubtitleMaxBytes: 2 }],
+    async (_bin, _argv, onLine) => {
+      onLine(null);
+      onLine('pos=N/A');
+      onLine('pts_time=0.5|dts_time=0.5|duration_time=N/A|pos=10|size=2');
+      onLine('pts_time=1.0|dts_time=1.0|duration_time=0.5|pos=20|size=10');
+    },
+    () => { throw new Error('ui'); },
+    10
+  );
+  assert.equal(subRes.get(2).packets, 1);
+
+  await assert.rejects(measureStreamTimelinesBatch(
+    'ffprobe',
+    '/nonexistent/a.mkv',
+    [{ index: 1, type: 'audio' }],
+    async (_bin, _argv, onLine) => {
+      for (let i = 0; i < 8200; i++) {
+        onLine('pts_time=N/A|dts_time=N/A|pos=10');
+      }
+    }
+  ), /no packets with usable PTS or DTS/);
+
+  const vidRes = await measureStreamTimelinesBatch(
+    'ffprobe',
+    '/nonexistent/a.mkv',
+    [{ index: 0, type: 'video' }],
+    async (_bin, _argv, onLine) => {
+      onLine('pts_time=0.0|dts_time=0.2');
+      onLine('pts_time=0.5|dts_time=0.1');
+    }
+  );
+  assert.equal(vidRes.get(0).outputDtsBackwardCount, 1);
+});

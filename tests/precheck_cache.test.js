@@ -249,3 +249,88 @@ test('precheck_cache covers path validation, envelope corruption/cleanup, legacy
   fs.writeFileSync(srcCachePath,zlib.gzipSync(JSON.stringify({checksum:hdrSum,payload:corruptHdrPayload})));
   assert.equal(loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1,hdrSignature:h1}).hdrReason,'corrupt');
 });
+
+test('precheck cache covers path/identity guards, size limits, partial/corrupt records, and unlink errors',t=>{
+  const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),zlib=require('node:zlib'),crypto=require('node:crypto');
+  const {
+    sourcePrecheckPathFor,candidateFramesPathFor,validFrameScanEvidence,
+    savePrecheckCache,loadPrecheckCache,removePrecheckCache,
+    saveSourcePrecheck,loadSourcePrecheck,removeSourcePrecheck,
+    saveCandidateFramesCache,loadCandidateFramesCache
+  }=require('../src/precheck_cache');
+  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'v15-precheck-edge-')));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const qRoot=path.join(root,'tdarr-av1-quarantine');
+  fs.mkdirSync(qRoot);
+
+  const sourceKey='a'.repeat(64),sourceHash='b'.repeat(64),candidateHash='c'.repeat(64),v1='1'.repeat(64),a1='2'.repeat(64),h1='3'.repeat(64);
+  const id=`${sourceKey}-${sourceHash}-${'d'.repeat(24)}`;
+  const entry={root,quarantineRoot:qRoot,id,sourceKey,sourceHash,candidateHash,candidatePath:path.join(qRoot,`${id}.mkv`)};
+
+  assert.throws(()=>sourcePrecheckPathFor(null),/Invalid precheck source identity/);
+  assert.throws(()=>sourcePrecheckPathFor({...entry,sourceKey:undefined,id:undefined}),/Invalid precheck source identity/);
+  assert.throws(()=>sourcePrecheckPathFor({...entry,sourceKey:'f'.repeat(64)}),/Invalid precheck source identity/);
+  assert.equal(sourcePrecheckPathFor({...entry,sourceKey:undefined}).endsWith(`${sourceKey}-${sourceHash}.prechecks.gz`),true);
+  assert.throws(()=>candidateFramesPathFor(null),/Invalid candidate frames identity/);
+  assert.equal(savePrecheckCache(null,'bad',{}),false);
+  assert.equal(loadPrecheckCache(entry,'bad'),null);
+
+  // validFrameScanEvidence with requireStaticInfo=false and undefined timestamps/staticInfo
+  assert.equal(validFrameScanEvidence({frames:1,interlaced:0,dovi:0,hdr10plus:0,otherDynamic:0,colorInfo:{}},{requireStaticInfo:false}),true);
+
+  const frameScan={frames:1,timestamps:[0],interlaced:0,dovi:0,hdr10plus:0,otherDynamic:0,staticInfo:{},colorInfo:{}};
+  const audio={streams:[{index:1,timeBase:'1/1000'}],repairs:[]};
+  const data={frameScan,audio};
+
+  // Size limit branches in writeSignedEnvelope
+  t.mock.method(Buffer,'byteLength',()=>17*1024*1024);
+  assert.equal(saveSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1},data),false);
+  t.mock.restoreAll();
+  t.mock.method(zlib,'gzipSync',()=>Buffer.alloc(5*1024*1024));
+  assert.equal(saveSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1},data),false);
+  t.mock.restoreAll();
+
+  // safeUnlink non-ENOENT throw via removePrecheckCache when target is a directory
+  const legacyDirPath=`${entry.candidatePath}.prechecks.gz`;
+  fs.mkdirSync(legacyDirPath);
+  assert.throws(()=>removePrecheckCache(entry));
+  fs.rmdirSync(legacyDirPath);
+
+  assert.equal(saveSourcePrecheck(entry,null,data),false);
+  assert.equal(saveSourcePrecheck(entry,{videoSignature:v1},{frameScan}),true);
+  assert.equal(loadSourcePrecheck(entry,null).videoReason,'invalid_signature');
+  assert.equal(loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1,hdrSignature:h1}).hdrReason,'missing');
+
+  // Legacy fallback throwing precheckPathFor + removeSourcePrecheck catching precheckPathFor
+  const badCandEntry={...entry,candidatePath:'/nonexistent/wrong.mkv'};
+  removeSourcePrecheck(badCandEntry);
+  assert.equal(loadSourcePrecheck(badCandEntry,{videoSignature:v1,audioSignature:a1}).videoReason,'missing');
+
+  // Version mismatch, sourceHash mismatch, corrupt frameScan/audio, hit === 'none'
+  const srcPath=sourcePrecheckPathFor(entry);
+  const writeRaw=obj=>{
+    const payload=JSON.stringify(obj);
+    const checksum=crypto.createHash('sha256').update(payload).digest('hex');
+    fs.writeFileSync(srcPath,zlib.gzipSync(JSON.stringify({checksum,payload})));
+  };
+  writeRaw({version:99});
+  assert.equal(loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1}).videoReason,'version_changed');
+  writeRaw({version:2,sourceHash:'0'.repeat(64)});
+  assert.equal(loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1}).videoReason,'source_hash_changed');
+  writeRaw({version:2,sourceHash,videoSignature:v1,audioSignature:a1,data:{frameScan:null,audio:{bad:true}}});
+  const corruptRes=loadSourcePrecheck(entry,{videoSignature:v1,audioSignature:a1});
+  assert.equal(corruptRes.hit,'none');
+  assert.equal(corruptRes.videoReason,'corrupt');
+  assert.equal(corruptRes.audioReason,'corrupt');
+
+  // Candidate frames cache edge cases
+  assert.equal(saveCandidateFramesCache(entry,null,frameScan),false);
+  assert.equal(loadCandidateFramesCache(entry,null).reason,'invalid_signature');
+  const candPath=candidateFramesPathFor(entry);
+  const badCandPayload=JSON.stringify({version:99,candidateHash,signature:v1,frameScan});
+  fs.writeFileSync(candPath,zlib.gzipSync(JSON.stringify({
+    checksum:crypto.createHash('sha256').update(badCandPayload).digest('hex'),
+    payload:badCandPayload
+  })));
+  assert.equal(loadCandidateFramesCache(entry,v1).reason,'corrupt');
+});

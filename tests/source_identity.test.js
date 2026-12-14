@@ -164,3 +164,60 @@ test('source_identity handles empty files, oversized stat guard, and mid-hash fi
   await assert.rejects(hashFileAsync(nonEmpty), /File changed during content verification/);
 });
 
+test('source_identity covers non-regular files, invalid chunkBytes, throttled progress, early EOF, and path/dev/size diffs', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdarr-source-identity-edge-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.throws(() => hashFilePath(dir), /Path is not a regular file/);
+  await assert.rejects(hashFileAsync(dir), /Path is not a regular file/);
+
+  const { source, current } = withFiles(t, Buffer.alloc(64, 0x61), Buffer.alloc(64, 0x61));
+  const origFstat = fs.fstatSync;
+  t.mock.method(fs, 'fstatSync', (targetFd, opts) => {
+    const st = origFstat.call(fs, targetFd, opts);
+    return opts?.bigint ? {
+      isFile: () => true,
+      size: BigInt(Number.MAX_SAFE_INTEGER) + 1n,
+      dev: st.dev,
+      ino: st.ino,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs
+    } : st;
+  });
+  assert.throws(() => hashFilePath(current), /safe positional-read limit/);
+  await assert.rejects(hashFileAsync(current), /safe positional-read limit/);
+  t.mock.restoreAll();
+
+  const progressCalls = [];
+  await hashFileAsync(current, {
+    chunkBytes: 0,
+    minIntervalMs: 60000,
+    onProgress: info => progressCalls.push(info)
+  });
+  assert.equal(progressCalls.length, 1);
+
+  const multiEvents = [];
+  const bigFile = path.join(dir, 'big.bin');
+  fs.writeFileSync(bigFile, Buffer.alloc(100, 0x42));
+  await hashFileAsync(bigFile, {
+    chunkBytes: 20,
+    minIntervalMs: 60000,
+    onProgress: info => multiEvents.push(info)
+  });
+  assert.equal(multiEvents.at(-1).ratio, 1);
+
+  // Early EOF (readSync returns 0)
+  const fd = fs.openSync(source, 'r');
+  t.after(() => fs.closeSync(fd));
+  t.mock.method(fs, 'readSync', () => 0);
+  assert.deepEqual(compareOpenFileToPath(fd, current), { identical: false });
+  assert.throws(() => hashFilePath(current), /File changed or ended during content verification/);
+  await assert.rejects(hashFileAsync(current), /File changed or ended during content verification/);
+  t.mock.restoreAll();
+
+  const base = { realPath: '/a.mkv', dev: 1n, ino: 2n, size: 10n, mtimeNs: 20n, ctimeNs: 30n };
+  const diff = diffOriginalSnapshot(base, { ...base, dev: 9n, size: 11n }, '/b.mkv');
+  assert.deepEqual(diff.changed, ['path', 'device', 'size']);
+  assert.equal(diff.sameStableMetadata, false);
+  assert.equal(diff.identityMoved, true);
+});
+

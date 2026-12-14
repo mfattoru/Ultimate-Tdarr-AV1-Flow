@@ -210,3 +210,36 @@ test('batched audio DTS scanner skips suffix-matching keys, handles invalid stre
   assert.equal(res.get(2).packetCount,1);
   assert.equal(res.get(2).missingDts,1);
 });
+
+test('audio timing covers invalid time bases, null timelines, line parsing edges, and progress throttling',async()=>{
+  const {timeBaseToSeconds,analyzeAudioDtsTimeline,parseAudioDtsLine,scanAudioDtsPackets,scanAudioDtsPacketsBatch}=require('../src/audio_timing');
+  assert.equal(timeBaseToSeconds(null),null);
+  assert.equal(timeBaseToSeconds('0/1000'),null);
+  assert.equal(timeBaseToSeconds('1/0'),null);
+  assert.equal(analyzeAudioDtsTimeline(null,0.001).packetCount,0);
+  assert.equal(parseAudioDtsLine(null),null);
+  assert.equal(parseAudioDtsLine('pts_time=1.000|pos=10'),null);
+
+  const progress=[];
+  const single=await scanAudioDtsPackets('ffprobe','s.mkv',0,'bad',async(_bin,_argv,onLine)=>{
+    onLine('pts_time=0.000|dts_time=0.000|pos=N/A');
+    onLine('pts_time=0.010|dts_time=0.010|pos=100');
+    onLine('pts_time=0.020|dts_time=0.020|pos=100');
+  },ratio=>progress.push(ratio),1000000);
+  assert.equal(single.timeBaseKnown,false);
+  assert.equal(single.repairable,false);
+  assert.equal(progress.at(-1),1);
+
+  await scanAudioDtsPackets('ffprobe','s.mkv',0,'1/1000',async(_bin,_argv,onLine)=>{
+    onLine('dts_time=0.000|pos=10');
+  },()=>{throw new Error('ui');},100);
+
+  const batch=await scanAudioDtsPacketsBatch('ffprobe','s.mkv',[{index:0,timeBase:'1/1000'},{index:1,timeBase:'1/1000'}],async(_bin,_argv,onLine)=>{
+    onLine(null);
+    onLine('stream_index=0|dts_time=0.000|pos=10');
+    onLine('stream_index=0|dts_time=0.010|pos=10');
+    onLine('stream_index=1|dts_time=|pos=N/A');
+  },()=>{throw new Error('ui');},1000000);
+  assert.equal(batch.get(0).packetCount,2);
+  assert.equal(batch.get(1).missingDts,1);
+});

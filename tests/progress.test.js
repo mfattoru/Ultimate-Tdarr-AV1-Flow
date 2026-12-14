@@ -384,3 +384,141 @@ test('progress covers async rejected/throwing updateWorker, process exit listene
   fs.rmSync(prlimitDir,{recursive:true,force:true});
  }
 });
+
+
+test('progress covers synchronous spawn errors, stopOnLimit, growth edge errors, stage defaults, and stall-safe micro-nudges',async t=>{
+  const {
+    runLimitedFfmpeg,reportWorkerProgress,createStageProgressPlan,
+    stageProgressValue,createStallSafeProgressEmitter
+  }=require('../src/progress');
+
+  // reportWorkerProgress with undefined percentage, workerLog fallback, and 0-byte outputPath + initialOutputSizeBytes
+  const updates=[];
+  const zeroOut=fixture(t);
+  fs.writeFileSync(zeroOut,'');
+  reportWorkerProgress(
+    p=>updates.push(p),
+    {fps:12},
+    {CLIType:'ffmpeg',preset:'av1',lastPluginDetails:'d',workerLog:'log',outputPath:zeroOut,initialOutputSizeBytes:1024,initialEstimateBytes:2048}
+  );
+  assert.equal(updates[0].workerLog,'log');
+  assert.ok(updates[0].estSize>0);
+
+  // Synchronous spawn error (invalid command type)
+  const syncErr=await runLimitedFfmpeg({command:null,argv:[],durationSec:1});
+  assert.ok(syncErr.error);
+
+  // Stage plan defaults and stageProgressValue edge inputs
+  const defaultPlan=createStageProgressPlan({route:'unknown'});
+  assert.equal(defaultPlan.sourceScan.start,1);
+  assert.equal(stageProgressValue(null,NaN),0);
+
+  // Stall-safe emitter with zero-span range, NaN update, no updateWorker, and micro-nudge heartbeat
+  const zeroEmitter=createStallSafeProgressEmitter({range:null,minStep:-1,heartbeatIntervalMs:-1});
+  zeroEmitter.update(NaN);
+  assert.equal(await zeroEmitter.run(async()=>'ok'),'ok');
+
+  const nudges=[];
+  const nudgeEmitter=createStallSafeProgressEmitter({
+    updateWorker:p=>nudges.push(p.percentage),
+    range:{start:10,end:10.01},
+    heartbeatIntervalMs:15
+  });
+  await nudgeEmitter.run(()=>new Promise(r=>setTimeout(r,55)));
+  assert.ok(nudges.length>=2);
+
+  // runLimitedFfmpeg: buffer >65536, trailing partial line without newline, NaN progressStart/End, stopOnLimit, and non-capacity grow error
+  const tracked=[];const untracked=[];const terminated=[];
+  global.trackReservationChild=p=>tracked.push(p);
+  global.untrackReservationChild=p=>untracked.push(p);
+  global.terminateReservationChild=(p,sig)=>{terminated.push(sig);try{p.kill(sig);}catch(_){}};
+  t.after(()=>{
+    delete global.trackReservationChild;
+    delete global.untrackReservationChild;
+    delete global.terminateReservationChild;
+  });
+
+  const bigOutRes=await runLimitedFfmpeg({
+    command:process.execPath,
+    argv:['-e','process.stdout.write("x".repeat(70000)+"\\nnotkv\\nout_time_us=500000\\nprogress=end");'],
+    durationSec:1,
+    progressStart:NaN,
+    progressEnd:NaN,
+    updateWorker:()=>{}
+  });
+  assert.equal(bigOutRes.status,0);
+  assert.ok(tracked.length>=1);
+  assert.ok(untracked.length>=1);
+
+  const stopLimitOut=fixture(t);
+  fs.writeFileSync(stopLimitOut,Buffer.alloc(500));
+  const stopLimitRes=await runLimitedFfmpeg({
+    command:process.execPath,
+    argv:['-e','setInterval(()=>{},1000);'],
+    durationSec:1,
+    capacity:{outputPath:stopLimitOut,initialBytes:400n,stopOnLimit:true}
+  });
+  assert.ok(stopLimitRes.capacityError && /reached its reserved file-size limit/.test(stopLimitRes.capacityError.message));
+  assert.ok(terminated.includes('SIGTERM'));
+
+  const noGrowOut=fixture(t);
+  fs.writeFileSync(noGrowOut,Buffer.alloc(900));
+  const noGrowRes=await runLimitedFfmpeg({
+    command:process.execPath,
+    argv:['-e','setInterval(()=>{},1000);'],
+    durationSec:1,
+    capacity:{outputPath:noGrowOut,initialBytes:1000n,headroomBytes:500n,pollMs:10,grow:'not-a-fn'}
+  });
+  assert.ok(noGrowRes.capacityError && /growth is unavailable/.test(noGrowRes.capacityError.message));
+
+  const underGrantOut=fixture(t);
+  fs.writeFileSync(underGrantOut,Buffer.alloc(900));
+  const underGrantRes=await runLimitedFfmpeg({
+    command:process.execPath,
+    argv:['-e','setInterval(()=>{},1000);'],
+    durationSec:1,
+    capacity:{outputPath:underGrantOut,initialBytes:1000n,headroomBytes:500n,pollMs:10,grow:async()=>1n}
+  });
+  assert.ok(underGrantRes.capacityError && /less capacity than requested/.test(underGrantRes.capacityError.message));
+});
+
+
+test('progress covers updateLimit/onLimit callbacks and non-capacity grow error',async t=>{
+  const {runLimitedFfmpeg}=require('../src/progress');
+  const out=fixture(t);
+  fs.writeFileSync(out,Buffer.alloc(900));
+  const limits=[];
+  const okRes=await runLimitedFfmpeg({
+    command:process.execPath,
+    argv:['-e','setTimeout(()=>process.exit(0),60);'],
+    durationSec:1,
+    capacity:{
+      outputPath:out,
+      initialBytes:1000n,
+      headroomBytes:500n,
+      chunkBytes:500n,
+      pollMs:10,
+      grow:async req=>req,
+      updateLimit:async()=>{},
+      onLimit:l=>limits.push(l)
+    }
+  });
+  assert.equal(okRes.status,0);
+  assert.ok(limits.length>=1);
+
+  const errOut=fixture(t);
+  fs.writeFileSync(errOut,Buffer.alloc(900));
+  const errRes=await runLimitedFfmpeg({
+    command:process.execPath,
+    argv:['-e','setInterval(()=>{},1000);'],
+    durationSec:1,
+    capacity:{
+      outputPath:errOut,
+      initialBytes:1000n,
+      headroomBytes:500n,
+      pollMs:10,
+      grow:async()=>{throw new Error('unexpected grow error');}
+    }
+  });
+  assert.ok(errRes.capacityError && /unexpected grow error/.test(errRes.capacityError.message));
+});
