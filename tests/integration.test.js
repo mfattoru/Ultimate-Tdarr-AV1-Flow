@@ -1477,3 +1477,31 @@ test('V16.23 QSV Non-monotonic DTS fallback logs SVT-AV1 CRF 28 and accepts veri
  assert.ok(x.logs.some(line=>line.includes('[Video packets] Verified 1 candidate equal-DTS tie(s) against source decoder best_effort_timestamp_time.')),'must log verified equal-DTS decode tie');
  assert.equal(a.variables.user.validation_report?.recoveries?.some(r=>r.code==='timestamp_isolated_decode'&&r.outcome==='passed'),true,'must route matched candidate DTS tie through timestamp_isolated_decode');
 });
+
+test('V16.24 QSV Non-monotonic DTS fallback passes monotonic setts bitstream filter to libsvtav1',async()=>{
+ const svtOut=path.join(dir,'v1624-svt-monotonic.mkv');
+ child.execFileSync('ffmpeg',['-v','error','-i',candidate,'-c','copy','-metadata:g','encoded_by=ArcAV1_SVTAV1_HDRFallback_V15','-y',svtOut],{stdio:'ignore'});
+ const x=load({matchedDecodeTieFallback:true,smallerOutput:svtOut});
+ const a=argsFor(source,x.logs);
+ const res=await run(x,a);
+ assert.equal(res.outputNumber,1,a.variables.user.failure_reason||x.logs.slice(-12).join('\n'));
+ const svtExec=x.logs.find(line=>line.includes('[Arc AV1 Single-Pass] Executing:')&&line.includes('libsvtav1'));
+ assert.ok(svtExec,'must log libsvtav1 fallback command');
+ assert.ok(svtExec.includes('setts=pts=if(eq(PTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(PTS\\,PREV_OUTPTS+1)\\,PTS)):dts=if(eq(DTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(DTS\\,PREV_OUTDTS+1)\\,DTS))'),`libsvtav1 Non-monotonic DTS fallback must chain monotonic setts filter; got: ${svtExec}`);
+});
+
+test('V16.24 real FFmpeg libsvtav1 encode with 1-frame backwards PTS succeeds with monotonic setts and passes compareVideoTimestamps',()=>{
+ const badSrc=path.join(dir,'v1624-backwards-pts-src.mkv');
+ const fixedOut=path.join(dir,'v1624-backwards-pts-out.mkv');
+ child.execFileSync('ffmpeg',['-y','-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=24000/1001:duration=1.25','-c:v','libx264','-bf','0','-pix_fmt','yuv420p',badSrc],{stdio:'ignore'});
+ const settsFilter='av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv,setts=pts=if(eq(PTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(PTS\\,PREV_OUTPTS+1)\\,PTS)):dts=if(eq(DTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(DTS\\,PREV_OUTDTS+1)\\,DTS))';
+ const failRes=child.spawnSync('ffmpeg',['-y','-xerror','-fflags','+genpts','-i',badSrc,'-map','0:0','-fps_mode:v','passthrough','-enc_time_base:v','1:1000','-vf','setpts=if(eq(N\\,22)\\,PTS-84\\,PTS),format=yuv420p10le','-bsf:v','av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv','-c:v','libsvtav1','-preset','12','-crf','28','-avoid_negative_ts','make_zero',fixedOut],{encoding:'utf8'});
+ assert.notEqual(failRes.status,0,'unpatched backwards PTS must fail muxing');
+ assert.match(failRes.stderr,/Non-monotonic DTS/);
+ const okRes=child.spawnSync('ffmpeg',['-y','-xerror','-fflags','+genpts','-i',badSrc,'-map','0:0','-fps_mode:v','passthrough','-enc_time_base:v','1:1000','-vf','setpts=if(eq(N\\,22)\\,PTS-84\\,PTS),format=yuv420p10le','-bsf:v',settsFilter,'-c:v','libsvtav1','-preset','12','-crf','28','-avoid_negative_ts','make_zero',fixedOut],{encoding:'utf8'});
+ assert.equal(okRes.status,0,`monotonic setts must succeed: ${okRes.stderr}`);
+ const outPackets=child.execFileSync('ffprobe',['-v','error','-select_streams','v:0','-show_packets','-show_entries','packet=pts_time,dts_time','-of','compact=p=0',fixedOut],{encoding:'utf8'}).trim().split(/\r?\n/);
+ assert.equal(outPackets.length,30,'frame count must be preserved');
+ const outPts=outPackets.map(line=>Number(line.match(/pts_time=([0-9.]+)/)[1]));
+ for(let i=1;i<outPts.length;i++)assert.ok(outPts[i]>outPts[i-1],`output PTS must be strictly monotonic at frame ${i}: ${outPts[i-1]} -> ${outPts[i]}`);
+});

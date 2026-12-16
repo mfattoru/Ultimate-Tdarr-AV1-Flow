@@ -757,24 +757,41 @@ one('  const vCodec = (mainVideo.codec_name || "").toLowerCase();', '''  const m
         initialWorkerProgressDetails.workerLog="Checking Dolby Vision base-layer metadata before the full source scan.";
         reportWorkerProgress(args.updateWorker,{percentage:0.5,fps:0,status:initialWorkerProgressDetails.status},initialWorkerProgressDetails);
         const preflightHdrFrames=readHdrFrames(ffprobeBin,inputPath,mainVideo.index);
-        preflightHdrSource=mergeHdrMetadata(mainVideo,preflightHdrFrames,{allowMissingLight:true});
-        const resolved=await resolveHdrLight(preflightHdrSource,preflightDoviRoute,async()=>{
-          if(cachedHdrPreflight && cachedHdrPreflight.route===preflightDoviRoute && cachedHdrPreflight.level6) {
-            preflightLevel6={value:cachedHdrPreflight.level6,frames:cachedHdrPreflight.frames};
-            log(`[HDR preflight] Reused cached Dolby Level 6 metadata (${preflightLevel6.frames} frames).`);
-            return preflightLevel6.value;
+        preflightHdrSource=mergeHdrMetadata(mainVideo,preflightHdrFrames,{allowMissingAll:true});
+        const hasBaseMastering=(preflightHdrSource.side_data_list || []).some(s=>s.side_data_type==="Mastering display metadata");
+        if(!hasBaseMastering) {
+          if(cachedHdrPreflight && cachedHdrPreflight.route===preflightDoviRoute && cachedHdrPreflight.level6 && cachedHdrPreflight.level9Checked) {
+            preflightLevel6={value:cachedHdrPreflight.level6,level6:cachedHdrPreflight.level6,level9:cachedHdrPreflight.level9 ?? null,frames:cachedHdrPreflight.frames};
+            log(`[HDR preflight] Reused cached Dolby Level 6${preflightLevel6.level9 ? "/9" : ""} metadata (${preflightLevel6.frames} frames).`);
+          } else {
+            didRunHdrPrecheck=true;
+            preflightLevel6=await doviProgress.run(()=>extractDolbyLevel6(ffmpegBin,inputPath,mainVideo.index,null,true,true,{expectedDuration:doviExpectedDuration,onProgress:onDoviProgress}));
+            hdrPreflightToSave={route:preflightDoviRoute,frames:preflightLevel6.frames,level6:preflightLevel6.level6,level9:preflightLevel6.level9 ?? null,level9Checked:true};
           }
-          didRunHdrPrecheck=true;
-          preflightLevel6=await doviProgress.run(()=>extractDolbyLevel6(ffmpegBin,inputPath,mainVideo.index,null,true,false,{expectedDuration:doviExpectedDuration,onProgress:onDoviProgress}));
-          hdrPreflightToSave={route:preflightDoviRoute,frames:preflightLevel6.frames,level6:preflightLevel6.value,level9:null};
-          return preflightLevel6.value;
-        });
-        preflightHdrSource=resolved.metadata;
-        preflightHdrLightOverride=resolved.override;
-        preflightHdrWarning=resolved.warning || null;
-        if(preflightHdrWarning) log(`[HDR warning] ${preflightHdrWarning}`);
-        const level6Status=preflightLevel6?" and Dolby Level 6 checks":"";
-        log(`[HDR preflight] Dolby Vision route ${preflightDoviRoute} passed metadata${level6Status} before the full source scan.`);
+          const doviTarget=buildDovi5HdrTarget(preflightLevel6.level6,preflightLevel6.level9);
+          preflightHdrSource={...preflightHdrSource,side_data_list:doviTarget.targetVideo.side_data_list};
+          preflightHdrMasterOverride=doviTarget.masteringDisplayArg;
+          preflightHdrLightOverride=doviTarget.contentLightArg;
+          log(`[HDR preflight] Dolby Vision route ${preflightDoviRoute} has no base-layer mastering display metadata; synthesized HDR10 metadata from RPU Level 6${preflightLevel6.level9 ? "/9" : ""} (${preflightLevel6.frames} frames).`);
+        } else {
+          const resolved=await resolveHdrLight(preflightHdrSource,preflightDoviRoute,async()=>{
+            if(cachedHdrPreflight && cachedHdrPreflight.route===preflightDoviRoute && cachedHdrPreflight.level6) {
+              preflightLevel6={value:cachedHdrPreflight.level6,frames:cachedHdrPreflight.frames};
+              log(`[HDR preflight] Reused cached Dolby Level 6 metadata (${preflightLevel6.frames} frames).`);
+              return preflightLevel6.value;
+            }
+            didRunHdrPrecheck=true;
+            preflightLevel6=await doviProgress.run(()=>extractDolbyLevel6(ffmpegBin,inputPath,mainVideo.index,null,true,false,{expectedDuration:doviExpectedDuration,onProgress:onDoviProgress}));
+            hdrPreflightToSave={route:preflightDoviRoute,frames:preflightLevel6.frames,level6:preflightLevel6.value,level9:null};
+            return preflightLevel6.value;
+          });
+          preflightHdrSource=resolved.metadata;
+          preflightHdrLightOverride=resolved.override;
+          preflightHdrWarning=resolved.warning || null;
+          if(preflightHdrWarning) log(`[HDR warning] ${preflightHdrWarning}`);
+          const level6Status=preflightLevel6?" and Dolby Level 6 checks":"";
+          log(`[HDR preflight] Dolby Vision route ${preflightDoviRoute} passed metadata${level6Status} before the full source scan.`);
+        }
       }
     }
   } catch(err) {
@@ -998,11 +1015,12 @@ one('  const isEncodedByUs = Boolean(encodedByKey && String(formatTags[encodedBy
         const doviProfile=route=>/^dovi(7|81)_hdr10(?:plus_hdr10)?$/.exec(String(route || ''))?.[1] || '';
         if(doviProfile(preflightDoviRoute) && doviProfile(preflightDoviRoute)===doviProfile(hdrClass) && preflightHdrSource && !frameScan.staticInfo?.introSplice && !frameScan.staticInfo?.outroSplice && !frameScan.staticInfo?.varyingCll) {
           hdrSource=preflightHdrSource;
+          hdrMasterOverride=preflightHdrMasterOverride;
           hdrLightOverride=preflightHdrLightOverride;
         } else {
           const mediaInfoHdrSeed=hdrClass==="hdr10"?seedHdrMetadataFromMediaInfo(mainVideo,infoVideos[0],frameScan.staticInfo):{video:mainVideo,added:[],contentLightOverride:null};
           if(mediaInfoHdrSeed.added.length)log(`[HDR metadata] Filled missing FFprobe side data from stream-sourced MediaInfo fields: ${mediaInfoHdrSeed.added.join(", ")}. Candidate metadata must still match these values.`);
-          hdrSource = mergeHdrMetadata(mediaInfoHdrSeed.video,readHdrFrames(ffprobeBin,inputPath,mainVideo.index),{allowMissingLight:canUseDolbyLevel6 || hdrClass==="hdr10plus_hdr10" || hdrClass==="hdrvivid_hdr10",allowMissingAll:hdrClass==="hdr10"});
+          hdrSource = mergeHdrMetadata(mediaInfoHdrSeed.video,readHdrFrames(ffprobeBin,inputPath,mainVideo.index),{allowMissingLight:canUseDolbyLevel6 || hdrClass==="hdr10plus_hdr10" || hdrClass==="hdrvivid_hdr10",allowMissingAll:hdrClass==="hdr10" || canUseDolbyLevel6});
           const introNorm = normalizeIntroMasteringSplice(hdrSource, frameScan);
           if (introNorm.normalized) {
             const n = introNorm.normalized;
@@ -1034,15 +1052,27 @@ one('  const isEncodedByUs = Boolean(encodedByKey && String(formatTags[encodedBy
               log(`[HDR metadata] Normalized leading intro ${label} (${n.introFrames} frame(s)${durPart}: ${parts.join(", ")}) across ${n.postSpliceFrames} main frame(s).`);
             }
           }
-          const resolved = await resolveHdrLight(hdrSource,hdrClass,() => extractDolbyLevel6(ffmpegBin,inputPath,mainVideo.index,frameScan.frames,false,false,{
-            expectedDuration:Number(mainVideo.duration || args.inputFileObj?.ffProbeData?.format?.duration || 0),
-            onProgress:info=>reportWorkerProgress(args.updateWorker,{percentage:progressPlan.sourceScan.end,fps:Number(info?.fps || 0),status:"Precheck: Dolby Vision metadata"},initialWorkerProgressDetails)
-          }));
-          if (resolved.warning) log(`[HDR warning] ${resolved.warning}`);
-          hdrSource = resolved.metadata; hdrLightOverride = resolved.override || introNorm.contentLightArg || mediaInfoHdrSeed.contentLightOverride;
+          const hasBaseMasteringPost = (hdrSource.side_data_list || []).some(s => s.side_data_type === "Mastering display metadata");
+          if (canUseDolbyLevel6 && !hasBaseMasteringPost) {
+            const doviMeta = await extractDolbyLevel6(ffmpegBin, inputPath, mainVideo.index, frameScan.frames, true, true, {
+              expectedDuration: Number(mainVideo.duration || args.inputFileObj?.ffProbeData?.format?.duration || 0),
+              onProgress: info => reportWorkerProgress(args.updateWorker, {percentage: progressPlan.sourceScan.end, fps: Number(info?.fps || 0), status: "Precheck: Dolby Vision metadata"}, initialWorkerProgressDetails)
+            });
+            const doviTarget = buildDovi5HdrTarget(doviMeta.level6, doviMeta.level9);
+            hdrSource = {...hdrSource, side_data_list: doviTarget.targetVideo.side_data_list};
+            hdrMasterOverride = doviTarget.masteringDisplayArg;
+            hdrLightOverride = doviTarget.contentLightArg;
+          } else {
+            const resolved = await resolveHdrLight(hdrSource,hdrClass,() => extractDolbyLevel6(ffmpegBin,inputPath,mainVideo.index,frameScan.frames,false,false,{
+              expectedDuration:Number(mainVideo.duration || args.inputFileObj?.ffProbeData?.format?.duration || 0),
+              onProgress:info=>reportWorkerProgress(args.updateWorker,{percentage:progressPlan.sourceScan.end,fps:Number(info?.fps || 0),status:"Precheck: Dolby Vision metadata"},initialWorkerProgressDetails)
+            }));
+            if (resolved.warning) log(`[HDR warning] ${resolved.warning}`);
+            hdrSource = resolved.metadata; hdrLightOverride = resolved.override || introNorm.contentLightArg || mediaInfoHdrSeed.contentLightOverride;
+          }
         }
         const sourceStaticReqs = hdrFrameMetadataRequirements(hdrSource, hdrClass === "hdr10");
-        checkHdrFrameStatic(hdrSource, frameScan, !canUseDolbyLevel6 && sourceStaticReqs.requireLight, sourceStaticReqs.requireMastering);
+        checkHdrFrameStatic(hdrSource, frameScan, !canUseDolbyLevel6 && sourceStaticReqs.requireLight, !(canUseDolbyLevel6 && Boolean(hdrMasterOverride)) && sourceStaticReqs.requireMastering);
       }
       if (hdrClass === "hdr10plus_hdr10") {
         args.variables.user.hdr_conversion = "HDR10+ to HDR10 base layer; HDR10+ dynamic metadata removed";
@@ -1128,7 +1158,7 @@ one('''  if (!isAlreadyAV1 && isHdr) {
 one('    cmdArgs.push("-i", inputPath);', '    if (hdrMasterOverride && !forceStreamCopy) cmdArgs.push("-mastering_display", hdrMasterOverride);\n    if (hdrLightOverride && !forceStreamCopy) cmdArgs.push("-content_light", hdrLightOverride);\n    if (useHybrid && !forceStreamCopy) cmdArgs.push("-threads", String(getDecodeThreadCount()));\n    cmdArgs.push("-i", inputPath);\n    if (is12Bit && !forceStreamCopy) cmdArgs.push("-sws_dither", "ed");')
 one('    if (useHybrid && !forceStreamCopy) cmdArgs.push("-threads", String(getDecodeThreadCount()));', '    if ((useHybrid || useSoftwareFallback) && !forceStreamCopy) cmdArgs.push("-threads", String(getDecodeThreadCount()));')
 one('pipelineMode = "Full QSV Hardware (Native 10-bit GPU Decode + Pass-Through VPP + GPU AV1 Encode)";', 'pipelineMode = "Full QSV Hardware (Native 10-bit GPU Decode + Direct QSV + GPU AV1 Encode)";')
-one('const runFfmpeg = (useHybrid = false, forceStreamCopy = false, useIcqOnly = false) => {', 'const runFfmpeg = (useHybrid = false, forceStreamCopy = false, useSoftwareFallback = false, remuxSyntheticDts = false) => {')
+one('const runFfmpeg = (useHybrid = false, forceStreamCopy = false, useIcqOnly = false) => {', 'const runFfmpeg = (useHybrid = false, forceStreamCopy = false, useSoftwareFallback = false, remuxSyntheticDts = false, monotonicVideoTs = false) => {')
 one('''    if (!doCopyVideo) {
       // Both Full Hardware and Hybrid modes require VAAPI->QSV device context for av1_qsv encoder''', '''    if (!doCopyVideo && !useSoftwareFallback) {
       // Both Full Hardware and Hybrid modes require VAAPI->QSV device context for av1_qsv encoder''')
@@ -1195,7 +1225,10 @@ one('''        } else {
             ? { color_range: sdrSource.color_range }
             : {};
       const av1MetaBsf = buildAv1MetadataBsfArg(targetColorMeta);
-      if (av1MetaBsf) cmdArgs.push("-bsf:v", av1MetaBsf);''')
+      const videoBsfs = [];
+      if (av1MetaBsf) videoBsfs.push(av1MetaBsf);
+      if (monotonicVideoTs) videoBsfs.push("setts=pts=if(eq(PTS\\\\,NOPTS)\\\\,NOPTS\\\\,if(gt(N\\\\,0)\\\\,max(PTS\\\\,PREV_OUTPTS+1)\\\\,PTS)):dts=if(eq(DTS\\\\,NOPTS)\\\\,NOPTS\\\\,if(gt(N\\\\,0)\\\\,max(DTS\\\\,PREV_OUTDTS+1)\\\\,DTS))");
+      if (videoBsfs.length) cmdArgs.push("-bsf:v", videoBsfs.join(","));''')
 one('    const cmdArgs = ["-y", "-fflags", "+genpts+igndts"];', '    const cmdArgs = ["-y", "-xerror", "-fflags", "+genpts+igndts"];')
 one('''      cmdArgs.push(
         "-c:v", "av1_qsv",
@@ -1257,14 +1290,20 @@ e=e[:a]+'''  log(`[Arc AV1] Processing ${inputPath} using ${qualityLabel} ${qual
     }
     const qsvNonMonotonicDts = /\\[vost#[^\\]]*av1_qsv[^\\]]*\\][^\\n]*Non-monotonic DTS/i.test(String(result.stderr || "")) || (/av1_qsv/i.test(String(result.stderr || "")) && /Non-monotonic DTS/i.test(String(result.stderr || "")));
     if (result.status !== 0 && !softwareHdrFallback && qsvNonMonotonicDts) {
-      log(`[Arc AV1] QSV AV1 encode hit Non-monotonic DTS mux error; falling back to Software SVT-AV1 CRF 28.`);
+      log(`[Arc AV1] QSV AV1 encode hit Non-monotonic DTS mux error; falling back to Software SVT-AV1 CRF 28 with monotonic video timestamps.`);
       softwareHdrFallback = true;
       quality = 28;
       qualityLabel = "SVT-AV1 CRF";
       pipelineMode = "Software SVT-AV1 Fallback (QSV Non-monotonic DTS avoidance)";
       if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
       reportWorkerProgress(args.updateWorker,{percentage:progressPlan.encode.start,fps:0,status:"Retrying: Software SVT-AV1 CRF 28",resetProgress:true});
-      result = await runFfmpeg(false, false, true);
+      result = await runFfmpeg(false, false, true, false, true);
+      if (reachedLimit(result)) { log(`[Size guard] ${qualityLabel} ${quality} encode hit the source-size cap.`); return {ok:true,size:sourceBytes,ffmpeg:result}; }
+    } else if (result.status !== 0 && softwareHdrFallback && /Non-monotonic DTS/i.test(String(result.stderr || ""))) {
+      log(`[Arc AV1] SVT-AV1 encode hit Non-monotonic DTS mux error; retrying Software SVT-AV1 CRF ${quality} with monotonic video timestamps.`);
+      if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
+      reportWorkerProgress(args.updateWorker,{percentage:progressPlan.encode.start,fps:0,status:`Retrying: Software SVT-AV1 CRF ${quality}`,resetProgress:true});
+      result = await runFfmpeg(false, false, true, false, true);
       if (reachedLimit(result)) { log(`[Size guard] ${qualityLabel} ${quality} encode hit the source-size cap.`); return {ok:true,size:sourceBytes,ffmpeg:result}; }
     }
     const effectiveQ = softwareHdrFallback ? quality : q;

@@ -378,3 +378,12 @@ test('V16.24 engine matches FFmpeg 7 QSV decode errors for Hybrid CPU-decode fal
  assert.equal(decodeFailureRe.test('Error submitting packet to decoder'),true);
  assert.equal(decodeFailureRe.test('[vost#0:0/av1_qsv @ 0x1] [enc:av1_qsv @ 0x2] Could not open encoder before EOF'),false);
 });
+
+test('V16.24 engine synthesizes HDR10 metadata from Dolby RPU Level 6/9 when DV 8.1/7 base mastering is missing and applies monotonic video setts on Non-monotonic DTS fallback',()=>{
+ const runFfmpegBlock=engine.slice(engine.indexOf('const runFfmpeg ='),engine.indexOf('const cleanupChapters ='));
+ assert.ok(runFfmpegBlock.includes('monotonicVideoTs'),'runFfmpeg must accept monotonicVideoTs option');
+ assert.ok(runFfmpegBlock.includes('setts=pts=if(eq(PTS\\\\,NOPTS)\\\\,NOPTS\\\\,if(gt(N\\\\,0)\\\\,max(PTS\\\\,PREV_OUTPTS+1)\\\\,PTS)):dts=if(eq(DTS\\\\,NOPTS)\\\\,NOPTS\\\\,if(gt(N\\\\,0)\\\\,max(DTS\\\\,PREV_OUTDTS+1)\\\\,DTS))'),'monotonicVideoTs must append monotonic setts bitstream filter');
+ assert.ok(engine.includes('runFfmpeg(false, false, true, false, true)'),'Non-monotonic DTS fallback must invoke libsvtav1 with monotonicVideoTs=true');
+ assert.ok(engine.includes('has no base-layer mastering display metadata; synthesized HDR10 metadata from RPU Level 6'),'DV 8.1/7 preflight must synthesize HDR10 metadata from RPU Level 6/9 when base mastering is missing');
+ assert.ok(engine.includes('hdrMasterOverride=preflightHdrMasterOverride;'),'post-scan DV reuse must propagate preflightHdrMasterOverride');
+});

@@ -1225,3 +1225,41 @@ Replace the single monolithic engine hash (`__PRECHECK_ENGINE_HASH__`) and candi
 1. **Red Phase:** Add failing unit tests in `tests/policy.test.js` and `tests/flow.test.js`; run `node --test tests/policy.test.js tests/flow.test.js`.
 2. **Green Phase:** Update `src/policy.js` and `scripts/build.py`.
 3. **Verify:** Run `make check` (`python3 scripts/build.py`, `npm run test:coverage`, `git diff --check`).
+
+---
+
+# V16.24 DV 8.1/7 Missing Static HDR Base Metadata & Non-Monotonic DTS Monotonic `setts` Fallback Plan
+
+## Root Cause Diagnosis (From Logs)
+1. **`lggch7S-log.txt` (`Cars 2 (2011) [DSNP][WEBDL-2160p][DV HDR10][EAC3 Atmos 5.1]-HONE.mkv`) — Flow Bug / Gap:**
+   - Verified Dolby Vision Profile 8.1 (`dv_profile=8`, `dv_bl_signal_compatibility_id=1`, `BL+RPU`) with explicit HDR10 base-layer color (`bt2020`, `smpte2084`, `bt2020nc`, `tv`), but no HEVC base-layer `Mastering display metadata` or `Content light level metadata` SEI.
+   - `scripts/build.py` preflight (`mergeHdrMetadata(mainVideo, preflightHdrFrames, {allowMissingLight: true})`) hard-fails with `[HDR guard] HDR10 mastering or light metadata is missing; original retained.`, even though plain `hdr10` already allows missing static metadata (`allowMissingAll: true`) and `dovi5_hdr10` already synthesizes HDR10 static metadata from Dolby RPU Level 6 + Level 9 via `extractDolbyLevel6(..., includeLevel9=true)` + `buildDovi5HdrTarget`.
+2. **`R1EbTYq-log.txt` (`Yellow Mirror (2026) [DSNP][WEBDL-1080p][EAC3 5.1]-STRiKES.mkv`) — Flow Bug:**
+   - Source H.264 stream has a 1-frame PTS inversion near EOF (`1513595 ms -> 1513554 ms`, `-41 ms`).
+   - Because `-fps_mode:v passthrough -enc_time_base:v 1:1000` passes decoded frame PTS verbatim, `av1_qsv` fails with `Non-monotonic DTS`, triggers fallback to `libsvtav1` CRF 28 (29 min CPU encode), and `libsvtav1` fails at the exact same muxer check (`FFmpeg exit 234: [vost#0:0/libsvtav1] Non-monotonic DTS; previous: 1513595, current: 1513554; Error submitting a packet to the muxer: Invalid argument`).
+   - Verified locally with FFmpeg: chaining `setts=pts=if(eq(PTS\,NOPTS)\,NOPTS\,if(gt(N\,0)\,max(PTS\,PREV_OUTPTS+1)\,PTS)):dts=if(eq(DTS\,NOPTS)\,NOPTS\,if(gt(N\,0)\,max(DTS\,PREV_OUTDTS+1)\,DTS))` onto `-bsf:v` leaves strictly increasing packets untouched, clamps only the inverted packet by `+1 ms` (`<= 50 ms` validation tolerance), preserves exact frame count, and passes Matroska muxing with exit `0`.
+
+## Change Categorization
+- **Bug Fix / Behavioral Change (In-Place Candidate):**
+  - Changes DV 8.1/7 (`dovi81_hdr10`, `dovi7_hdr10`, `dovi81_hdr10plus_hdr10`, `dovi7_hdr10plus_hdr10`) behavior when base-layer `Mastering display metadata` is absent: instead of hard-failing at `[HDR guard]`, extract RPU Level 6 + Level 9 and synthesize HDR10 mastering display + CLL (or omit mastering cleanly on CMv2.9 without Level 9, matching `dovi5_hdr10`).
+  - Changes `Non-monotonic DTS` encode fallback behavior: append monotonic `setts` video bitstream filter (`monotonicVideoTs`) on `Non-monotonic DTS` fallback (`libsvtav1` fallback after QSV `Non-monotonic DTS`, and retry if primary `libsvtav1` hits `Non-monotonic DTS`), while keeping strict post-encode `compareVideoTimestamps` / `validateOutput` checks intact.
+
+## Files Affected
+- [`src/policy.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/policy.js):
+  - Add/generalize helper `buildDoviRpuHdrTarget(level6, level9, baseVideo)` (or reuse `buildDovi5HdrTarget` preserving verified base color fields) for DV 8.1/7 routes with missing base-layer mastering display metadata.
+- [`scripts/build.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build.py):
+  - **Issue 1 (DV 8.1/7 missing base mastering):**
+    - In Dolby preflight (`lines 757-778`), call `mergeHdrMetadata(mainVideo, preflightHdrFrames, {allowMissingAll: true})`. When base-layer `Mastering display metadata` is present, keep existing `resolveHdrLight` path unchanged. When absent, extract uniform RPU Level 6 + Level 9 (`includeLevel9 = true`, caching `level9` in `hdrPreflightToSave`), synthesize `preflightHdrSource`, `preflightHdrMasterOverride`, and `preflightHdrLightOverride` via `buildDovi5HdrTarget` (fail-closed if RPU Level 6 is missing/non-uniform or Level 9 index is unsupported).
+    - In post-scan (`lines 999-1045`), propagate `preflightHdrMasterOverride` alongside `preflightHdrLightOverride` when reusing preflight, mirror missing-base handling in the non-preflight fallback branch, and relax source-frame `requireMastering` in `checkHdrFrameStatic` only when mastering was synthesized from RPU (`canUseDolbyLevel6 && Boolean(hdrMasterOverride)`), while candidate output validation remains strict.
+  - **Issue 2 (Non-monotonic DTS monotonic `setts`):**
+    - Add `monotonicVideoTs = false` parameter to `runFfmpeg`. When `monotonicVideoTs && !doCopyVideo`, append `setts=pts=if(eq(PTS\,NOPTS)\,NOPTS\,if(gt(N\,0)\,max(PTS\,PREV_OUTPTS+1)\,PTS)):dts=if(eq(DTS\,NOPTS)\,NOPTS\,if(gt(N\,0)\,max(DTS\,PREV_OUTDTS+1)\,DTS))` to `-bsf:v` (comma-chained after `av1_metadata` if present).
+    - Pass `monotonicVideoTs = true` when falling back from `av1_qsv` `Non-monotonic DTS` to `libsvtav1` CRF 28, and retry once with `monotonicVideoTs = true` if a primary `libsvtav1` encode hits `Non-monotonic DTS`.
+- [`tests/policy.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/policy.test.js), [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js), [`tests/integration.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/integration.test.js):
+  - Add TDD unit, flow-contract, and real-FFmpeg integration tests for both fixes.
+- [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json):
+  - Regenerate deterministically via `python3 scripts/build.py`.
+
+## Step-by-Step Execution Path (TDD)
+1. **Red Phase:** Add failing unit/flow/integration tests for (a) DV 8.1 missing base-layer mastering display metadata synthesized via RPU Level 6 + Level 9 (with and without Level 9), and (b) `Non-monotonic DTS` monotonic `setts` bitstream filter on `libsvtav1` fallback (plus real FFmpeg test with 1-frame backwards PTS); confirm tests fail.
+2. **Green Phase:** Implement changes in `src/policy.js` and `scripts/build.py`, rebuild `flow.json` via `python3 scripts/build.py`.
+3. **Verify:** Run `python3 scripts/stage_signatures.py --check-isolation` and `make check` (`build`, `test:coverage` at 100% lines / 100% functions / >=95% branches, `git diff --check`).
