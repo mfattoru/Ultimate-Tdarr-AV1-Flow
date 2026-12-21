@@ -1487,14 +1487,14 @@ test('V16.24 QSV Non-monotonic DTS fallback passes monotonic setts bitstream fil
  assert.equal(res.outputNumber,1,a.variables.user.failure_reason||x.logs.slice(-12).join('\n'));
  const svtExec=x.logs.find(line=>line.includes('[Arc AV1 Single-Pass] Executing:')&&line.includes('libsvtav1'));
  assert.ok(svtExec,'must log libsvtav1 fallback command');
- assert.ok(svtExec.includes('setts=pts=if(eq(PTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(PTS\\,PREV_OUTPTS+1)\\,PTS)):dts=if(eq(DTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(DTS\\,PREV_OUTDTS+1)\\,DTS))'),`libsvtav1 Non-monotonic DTS fallback must chain monotonic setts filter; got: ${svtExec}`);
+ assert.ok(svtExec.includes('setts=dts=if(eq(DTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(DTS\\,PREV_OUTDTS+1)\\,DTS))'),`libsvtav1 Non-monotonic DTS fallback must chain monotonic setts filter without +1ms PTS drift; got: ${svtExec}`);
 });
 
 test('V16.24 real FFmpeg libsvtav1 encode with 1-frame backwards PTS succeeds with monotonic setts and passes compareVideoTimestamps',()=>{
  const badSrc=path.join(dir,'v1624-backwards-pts-src.mkv');
  const fixedOut=path.join(dir,'v1624-backwards-pts-out.mkv');
  child.execFileSync('ffmpeg',['-y','-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=24000/1001:duration=1.25','-c:v','libx264','-bf','0','-pix_fmt','yuv420p',badSrc],{stdio:'ignore'});
- const settsFilter='av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv,setts=pts=if(eq(PTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(PTS\\,PREV_OUTPTS+1)\\,PTS)):dts=if(eq(DTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(DTS\\,PREV_OUTDTS+1)\\,DTS))';
+ const settsFilter='av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv,setts=dts=if(eq(DTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(DTS\\,PREV_OUTDTS+1)\\,DTS))';
  const failRes=child.spawnSync('ffmpeg',['-y','-xerror','-fflags','+genpts','-i',badSrc,'-map','0:0','-fps_mode:v','passthrough','-enc_time_base:v','1:1000','-vf','setpts=if(eq(N\\,22)\\,PTS-84\\,PTS),format=yuv420p10le','-bsf:v','av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv','-c:v','libsvtav1','-preset','12','-crf','28','-avoid_negative_ts','make_zero',fixedOut],{encoding:'utf8'});
  assert.notEqual(failRes.status,0,'unpatched backwards PTS must fail muxing');
  assert.match(failRes.stderr,/Non-monotonic DTS/);
@@ -1503,5 +1503,34 @@ test('V16.24 real FFmpeg libsvtav1 encode with 1-frame backwards PTS succeeds wi
  const outPackets=child.execFileSync('ffprobe',['-v','error','-select_streams','v:0','-show_packets','-show_entries','packet=pts_time,dts_time','-of','compact=p=0',fixedOut],{encoding:'utf8'}).trim().split(/\r?\n/);
  assert.equal(outPackets.length,30,'frame count must be preserved');
  const outPts=outPackets.map(line=>Number(line.match(/pts_time=([0-9.]+)/)[1]));
- for(let i=1;i<outPts.length;i++)assert.ok(outPts[i]>outPts[i-1],`output PTS must be strictly monotonic at frame ${i}: ${outPts[i-1]} -> ${outPts[i]}`);
+ const outDts1=outPackets.map(line=>Number(line.match(/dts_time=([0-9.-]+)/)[1]));
+ for(let i=1;i<outDts1.length;i++)assert.ok(outDts1[i]>outDts1[i-1],`output DTS must be strictly monotonic at frame ${i}: ${outDts1[i-1]} -> ${outDts1[i]}`);
+});
+
+test('V16.25 real FFmpeg libsvtav1 encode with 60 duplicate-PTS frames preserves exact PTS without cumulative +1ms drift',()=>{
+ const dupSrc=path.join(dir,'v1625-dup-pts-src.mkv');
+ const dupOut=path.join(dir,'v1625-dup-pts-out.mkv');
+ child.execFileSync('ffmpeg',['-y','-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=24000/1001:duration=3.5','-c:v','libx264','-bf','0','-pix_fmt','yuv420p',dupSrc],{stdio:'ignore'});
+ const settsFilter='av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv,setts=dts=if(eq(DTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(DTS\\,PREV_OUTDTS+1)\\,DTS))';
+ const okRes=child.spawnSync('ffmpeg',['-y','-xerror','-fflags','+genpts','-i',dupSrc,'-map','0:0','-fps_mode:v','passthrough','-enc_time_base:v','1:1000','-vf','setpts=if(gte(N\\,10)*lt(N\\,70)\\,10*42\\,PTS),format=yuv420p10le','-bsf:v',settsFilter,'-c:v','libsvtav1','-preset','12','-crf','28','-avoid_negative_ts','make_zero',dupOut],{encoding:'utf8'});
+ assert.equal(okRes.status,0,`monotonic DTS setts must succeed on duplicate-PTS run: ${okRes.stderr}`);
+ const outPackets=child.execFileSync('ffprobe',['-v','error','-select_streams','v:0','-show_packets','-show_entries','packet=pts_time,dts_time','-of','compact=p=0',dupOut],{encoding:'utf8'}).trim().split(/\r?\n/);
+ assert.equal(outPackets.length,84,'frame count must be preserved');
+ const outPts=outPackets.map(line=>Number(line.match(/pts_time=([0-9.]+)/)[1]));
+ const outDts=outPackets.map(line=>Number(line.match(/dts_time=([0-9.]+)/)[1]));
+ assert.ok(outPts[69]-outPts[10]<=0.061,`duplicate PTS run must stay within 1ms/tie muxer spacing: ${outPts[10]} -> ${outPts[69]}`);
+ for(let i=1;i<outDts.length;i++)assert.ok(outDts[i]>outDts[i-1],`output DTS must be strictly increasing at frame ${i}: ${outDts[i-1]} -> ${outDts[i]}`);
+});
+
+test('V16.26 real FFmpeg delayed-audio encode preserves video and audio start times with -avoid_negative_ts make_non_negative',()=>{
+ const delayedSrc=path.join(dir,'v1626-delayed-audio-src.mkv');
+ const nonNegOut=path.join(dir,'v1626-delayed-audio-nonneg.mkv');
+ child.execFileSync('ffmpeg',['-y','-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=24000/1001:duration=2','-itsoffset','0.2','-f','lavfi','-i','sine=frequency=440:duration=2','-c:v','libx264','-bf','0','-pix_fmt','yuv420p','-c:a','eac3',delayedSrc],{stdio:'ignore'});
+ const okRes=child.spawnSync('ffmpeg',['-y','-xerror','-fflags','+genpts','-i',delayedSrc,'-map','0:0','-fps_mode:v','passthrough','-enc_time_base:v','1:1000','-vf','format=yuv420p10le','-c:v','libsvtav1','-preset','12','-crf','32','-svtav1-params','lp=1:log-level=0','-map','0:1','-c:a','copy','-max_interleave_delta','10000000','-avoid_negative_ts','make_non_negative',nonNegOut],{encoding:'utf8'});
+ assert.equal(okRes.status,0,`make_non_negative encode must succeed: ${okRes.stderr}`);
+ const vPts=child.execFileSync('ffprobe',['-v','error','-select_streams','v:0','-read_intervals','%+#6','-show_packets','-show_entries','packet=pts_time','-of','csv=p=0',nonNegOut],{encoding:'utf8'}).trim().split(/\r?\n/).map(Number);
+ const aPts=child.execFileSync('ffprobe',['-v','error','-select_streams','a:0','-read_intervals','%+#2','-show_packets','-show_entries','packet=pts_time','-of','csv=p=0',nonNegOut],{encoding:'utf8'}).trim().split(/\r?\n/).map(line=>Number(line.split(',')[0]));
+ assert.ok(Math.abs(vPts[0])<0.01,`video must stay anchored near 0s: ${vPts[0]}`);
+ assert.ok(aPts[0]>=0.18&&aPts[0]<=0.22,`delayed audio must stay near +0.200s: ${aPts[0]}`);
+ for(let i=1;i<vPts.length;i++)assert.ok(vPts[i]>vPts[i-1],`video PTS must stay strictly increasing at frame ${i}: ${vPts[i-1]} -> ${vPts[i]}`);
 });

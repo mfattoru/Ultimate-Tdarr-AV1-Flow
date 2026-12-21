@@ -1227,7 +1227,7 @@ one('''        } else {
       const av1MetaBsf = buildAv1MetadataBsfArg(targetColorMeta);
       const videoBsfs = [];
       if (av1MetaBsf) videoBsfs.push(av1MetaBsf);
-      if (monotonicVideoTs) videoBsfs.push("setts=pts=if(eq(PTS\\\\,NOPTS)\\\\,NOPTS\\\\,if(gt(N\\\\,0)\\\\,max(PTS\\\\,PREV_OUTPTS+1)\\\\,PTS)):dts=if(eq(DTS\\\\,NOPTS)\\\\,NOPTS\\\\,if(gt(N\\\\,0)\\\\,max(DTS\\\\,PREV_OUTDTS+1)\\\\,DTS))");
+      if (monotonicVideoTs) videoBsfs.push("setts=dts=if(eq(DTS\\\\,NOPTS)\\\\,NOPTS\\\\,if(gt(N\\\\,0)\\\\,max(DTS\\\\,PREV_OUTDTS+1)\\\\,DTS))");
       if (videoBsfs.length) cmdArgs.push("-bsf:v", videoBsfs.join(","));''')
 one('    const cmdArgs = ["-y", "-fflags", "+genpts+igndts"];', '    const cmdArgs = ["-y", "-xerror", "-fflags", "+genpts+igndts"];')
 one('''      cmdArgs.push(
@@ -1481,6 +1481,7 @@ one('    return spawnSync(ffmpegBin, cmdArgs, { encoding: "utf8", maxBuffer: 50 
       : undefined;
     return runLimitedFfmpeg({command:"prlimit",argv:[`--fsize=${useUnlimitedRlimit ? "unlimited" : `${processSizeLimit}:unlimited`}`, "--", ffmpegBin, ...cmdArgs],durationSec,updateWorker:args.updateWorker,workerDetails,progressStart,progressEnd,capacity:processCapacity,env:ffmpegEnv});''')
 one('    const cmdArgs = ["-y", "-xerror", "-fflags", "+genpts+igndts"];', '    const cmdArgs = ["-y", "-xerror", "-progress", "pipe:1", "-nostats", "-fflags", (forceStreamCopy && !remuxSyntheticDts) ? "+genpts+igndts" : "+genpts"];')
+one('      "-avoid_negative_ts", "make_zero",', '      "-avoid_negative_ts", "make_non_negative",')
 one('''    if (hasClampedChapters && clampedMetaPath) {
       cmdArgs.push("-i", clampedMetaPath, "-map_metadata", "0", "-map_chapters", "1");
     }''', '''    if (hasClampedChapters && clampedMetaPath) {

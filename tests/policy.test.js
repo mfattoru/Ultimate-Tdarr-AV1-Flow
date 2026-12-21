@@ -2445,3 +2445,57 @@ for(const line of state.frames) process.stdout.write(line+'\\n');
   fs.rmSync(tempDir,{recursive:true,force:true});
  }
 });
+
+test('V16.25 verifySampledPrefixTimestampsWithBestEffort requests +16 lookahead frames to avoid HEVC B-frame tail truncation',async()=>{
+ const os=require('node:os');
+ const tempDir=fs.mkdtempSync(path.join(os.tmpdir(),'tdarr-ctts-lookahead-'));
+ try {
+  const scriptPath=path.join(tempDir,'fake-ffprobe-lookahead.sh');
+  const dummy=path.join(tempDir,'source.mp4');
+  fs.writeFileSync(dummy,'dummy');
+  // Simulates ffprobe -read_intervals %+#N: the last 2 frames of the interval are flushed early (timestamps jump ahead)
+  fs.writeFileSync(scriptPath,`#!/usr/bin/env node
+const argv=process.argv;
+const spec=argv[argv.indexOf('-read_intervals')+1]||'';
+const m=spec.match(/^%\\+#(\\d+)$/);
+const count=m?Number(m[1]):32;
+const step=1001/24000;
+for(let i=0;i<count;i++){
+  const pts=(i===3?0.062542:i===5?0.104250:i*step).toFixed(6);
+  const be=((i>=count-2?i+2:i)*step).toFixed(6);
+  process.stdout.write('frame|pts_time='+pts+'|best_effort_timestamp_time='+be+'\\n');
+}
+`,{mode:0o755});
+  const total=60,step=1001/24000;
+  const srcTs=Array.from({length:total},(_,i)=>i===3?0.062542:i===5?0.104250:i*step);
+  const outTs=Array.from({length:total},(_,i)=>Number((i*step).toFixed(3)));
+  const recovered=await p.testVerifySampledPrefixTimestampsWithBestEffort(scriptPath,dummy,0,{frames:total,scanMode:'sampled',timestamps:srcTs},{frames:total,scanMode:'sampled',timestamps:outTs},4);
+  assert.equal(recovered,true);
+ } finally {
+  fs.rmSync(tempDir,{recursive:true,force:true});
+ }
+});
+
+test('V16.26 luminance-only mastering display metadata reports incomplete static HDR metadata instead of conflict',async()=>{
+ const nodeOs=require('node:os');
+ const tempDir=fs.mkdtempSync(path.join(nodeOs.tmpdir(),'tdarr-hdr-incomplete-'));
+ try {
+  const dummyMedia=path.join(tempDir,'got-hdr.mkv');
+  fs.writeFileSync(dummyMedia,'dummy');
+  const scriptPath=path.join(tempDir,'ffprobe-incomplete');
+  const line='frame|best_effort_timestamp_time=0.000000|color_range=tv|color_space=bt2020nc|color_primaries=bt2020|color_transfer=smpte2084|side_datum/mastering_display_metadata:side_data_type=Mastering display metadata|side_datum/mastering_display_metadata:min_luminance=2568559/1284279439|side_datum/mastering_display_metadata:max_luminance=1000/1';
+  const outFile=path.join(tempDir,'lines.txt');
+  fs.writeFileSync(outFile,`${line}\n`);
+  fs.writeFileSync(scriptPath,`#!/bin/sh\nexec cat '${outFile.replace(/'/g,"'\\''")}'\n`);
+  fs.chmodSync(scriptPath,0o755);
+  await assert.rejects(
+   ()=>p.testScanFrames(scriptPath,dummyMedia,0,{scanMode:'full',staticMetadata:true,timestamps:true,failFast:true,scanRole:'source',allowIntroMasteringSplice:true}),
+   /Static HDR metadata is incomplete in decoded frames/
+  );
+  const scan=await p.testScanFrames(scriptPath,dummyMedia,0,{scanMode:'full',staticMetadata:true,timestamps:true,failFast:false,scanRole:'source',allowIntroMasteringSplice:true});
+  assert.equal(scan.staticInfo.conflict,true);
+  assert.equal(scan.staticInfo.incomplete,true);
+ } finally {
+  fs.rmSync(tempDir,{recursive:true,force:true});
+ }
+});

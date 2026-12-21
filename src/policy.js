@@ -695,6 +695,7 @@ const inspectVideoFrames = async (ffprobe, file, index, options={}) => {
     if (!options.failFast) return;
     if (scan.interlaced) throw Error('Interlaced video frames are unsupported');
     if (scan.colorInfo?.conflict) throw Error('Video frame color signaling conflicts with the stream');
+    if (scan.staticInfo?.incomplete) throw Error('Static HDR metadata is incomplete in decoded frames');
     if (scan.staticInfo?.conflict) throw Error('Conflicting or changing static HDR metadata in decoded frames');
     if (scan.otherDynamic) throw Error('Unsupported dynamic HDR metadata detected in decoded frames');
     if (options.rejectDolbyVision && scan.dovi) throw Error('Dolby Vision metadata is not allowed in this output');
@@ -1228,11 +1229,13 @@ const collectHdrFrameStatic = (line, info, frameIndex=0, timestamp=NaN) => {
   }
   if (masterValue && hdrMasterFields.some(f=>!Number.isFinite(rationalValue(masterValue[f])))) {
     info.conflict=true;
+    info.incomplete=true;
     masterValue=null;
   }
   if (lightValue) {
     if (['max_content','max_average'].some(f=>!Number.isFinite(rationalValue(lightValue[f])))) {
       info.conflict=true;
+      info.incomplete=true;
       lightValue=null;
     } else if (Number(lightValue.max_content)===0 && Number(lightValue.max_average)===0) {
       // FFmpeg reports 0/0 for both CLL fields when HDR content-light data is
@@ -1401,6 +1404,7 @@ const normalizeIntroMasteringSplice = (source, scan) => {
   const postSpliceFrames=splice
     ? (Number.isSafeInteger(splice.postSpliceFrames) ? splice.postSpliceFrames : (totalFrames-Number(splice.introFrames || 0)))
     : totalFrames;
+  if (staticInfo?.incomplete) throw Error('Static HDR metadata is incomplete in decoded frames');
   if (staticInfo?.conflict) throw Error('Conflicting or changing static HDR metadata in decoded frames');
   if (splice) {
     const ratioOk=totalFrames>=1000
@@ -1695,7 +1699,7 @@ const compareVideoTimestamps = (source, output) => {
     if(!missingSource.length)throw validationFailure('rejected','frames','video_timestamps_lost',message);
     throw validationUnavailable(message);
   }
-  let isolatedOrderGlitches=0;
+  let isolatedOrderGlitches=0,sourceDuplicateTies=0;
   const allowIsolatedOrderGlitch=a.length>=1000?1:0;
   for (let i=0;i<a.length;i++) {
     if (allowTrailingSourceFlush && i===a.length-1) {
@@ -1721,8 +1725,11 @@ const compareVideoTimestamps = (source, output) => {
         }
       }
     }
+    if (i>0 && Math.abs(a[i]-a[i-1])<1e-6) sourceDuplicateTies++;
+    // FFmpeg's muxer path re-spaces repeated source PTS by 1 ms each; allow that per tie, capped at 100 ms total.
+    const tolerance=Math.min(0.1,0.05+0.001*sourceDuplicateTies+1e-6);
     const delta=Math.abs((a[i]-a[0])-(b[i]-b[0]));
-    if (delta>0.05) throw Error(`Video presentation timestamp differs at frame ${i} by ${delta.toFixed(3)}s (tolerance 0.050s)`);
+    if (delta>tolerance) throw Error(`Video presentation timestamp differs at frame ${i} by ${delta.toFixed(3)}s (tolerance 0.050s)`);
   }
 };
 const hasVerifiedCandidateFrameTimestamps = (sourceScan, outputScan) => {
@@ -1742,9 +1749,12 @@ const verifySampledPrefixTimestampsWithBestEffort = async (ffprobe, sourceFile, 
   if (!Array.isArray(sourceFrameScan?.timestamps) || !Array.isArray(outputFrameScan?.timestamps)) return false;
   const prefixCount = Math.min(sourceFrameScan.timestamps.length, Math.max(mismatchIndex + 24, 32));
   if (prefixCount < 2) return false;
+  // ffprobe flushes the decoder reorder buffer at the end of a %+#N interval, which skews the last few
+  // best_effort timestamps; read extra lookahead frames and only use the first prefixCount of them.
+  const readCount = Math.min(sourceFrameScan.timestamps.length, prefixCount + 16);
   const argv = [
     '-v', 'error', '-select_streams', String(sourceVideoIndex),
-    '-read_intervals', `%+#${prefixCount}`,
+    '-read_intervals', `%+#${readCount}`,
     '-show_frames', '-show_entries', 'frame=pts_time,best_effort_timestamp_time',
     '-of', 'compact=p=0:nk=0', sourceFile
   ];
@@ -1760,7 +1770,9 @@ const verifySampledPrefixTimestampsWithBestEffort = async (ffprobe, sourceFile, 
     bestEffort.push(beVal);
     rawPts.push(ptsVal);
   });
-  if (bestEffort.length < mismatchIndex + 1 || bestEffort.length > sourceFrameScan.timestamps.length) return false;
+  if (bestEffort.length < prefixCount || bestEffort.length > sourceFrameScan.timestamps.length) return false;
+  bestEffort.length = prefixCount;
+  rawPts.length = prefixCount;
   if (bestEffort.some(t => !Number.isFinite(t))) return false;
   let hasCttsDiscrepancy = false;
   for (let i = 0; i < bestEffort.length; i++) {

@@ -382,8 +382,15 @@ test('V16.24 engine matches FFmpeg 7 QSV decode errors for Hybrid CPU-decode fal
 test('V16.24 engine synthesizes HDR10 metadata from Dolby RPU Level 6/9 when DV 8.1/7 base mastering is missing and applies monotonic video setts on Non-monotonic DTS fallback',()=>{
  const runFfmpegBlock=engine.slice(engine.indexOf('const runFfmpeg ='),engine.indexOf('const cleanupChapters ='));
  assert.ok(runFfmpegBlock.includes('monotonicVideoTs'),'runFfmpeg must accept monotonicVideoTs option');
- assert.ok(runFfmpegBlock.includes('setts=pts=if(eq(PTS\\\\,NOPTS)\\\\,NOPTS\\\\,if(gt(N\\\\,0)\\\\,max(PTS\\\\,PREV_OUTPTS+1)\\\\,PTS)):dts=if(eq(DTS\\\\,NOPTS)\\\\,NOPTS\\\\,if(gt(N\\\\,0)\\\\,max(DTS\\\\,PREV_OUTDTS+1)\\\\,DTS))'),'monotonicVideoTs must append monotonic setts bitstream filter');
+ assert.ok(runFfmpegBlock.includes('setts=dts=if(eq(DTS\\\\,NOPTS)\\\\,NOPTS\\\\,if(gt(N\\\\,0)\\\\,max(DTS\\\\,PREV_OUTDTS+1)\\\\,DTS))'),'monotonicVideoTs must clamp backward PTS without adding +1ms drift on equal PTS');
+ assert.equal(runFfmpegBlock.includes('PREV_OUTPTS+1'),false,'monotonicVideoTs must not add +1ms cumulative drift to equal video PTS');
  assert.ok(engine.includes('runFfmpeg(false, false, true, false, true)'),'Non-monotonic DTS fallback must invoke libsvtav1 with monotonicVideoTs=true');
  assert.ok(engine.includes('has no base-layer mastering display metadata; synthesized HDR10 metadata from RPU Level 6'),'DV 8.1/7 preflight must synthesize HDR10 metadata from RPU Level 6/9 when base mastering is missing');
  assert.ok(engine.includes('hdrMasterOverride=preflightHdrMasterOverride;'),'post-scan DV reuse must propagate preflightHdrMasterOverride');
+});
+
+test('V16.26 engine uses -avoid_negative_ts make_non_negative instead of make_zero to prevent delayed-audio timestamp shifts',()=>{
+ const runFfmpegBlock=engine.slice(engine.indexOf('const runFfmpeg ='),engine.indexOf('const cleanupChapters ='));
+ assert.match(runFfmpegBlock,/"-avoid_negative_ts",\s*"make_non_negative"/,'runFfmpeg must use -avoid_negative_ts make_non_negative');
+ assert.equal(runFfmpegBlock.includes('"make_zero"'),false,'runFfmpeg must not use -avoid_negative_ts make_zero');
 });

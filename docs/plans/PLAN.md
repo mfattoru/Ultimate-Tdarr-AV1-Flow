@@ -1263,3 +1263,167 @@ Replace the single monolithic engine hash (`__PRECHECK_ENGINE_HASH__`) and candi
 1. **Red Phase:** Add failing unit/flow/integration tests for (a) DV 8.1 missing base-layer mastering display metadata synthesized via RPU Level 6 + Level 9 (with and without Level 9), and (b) `Non-monotonic DTS` monotonic `setts` bitstream filter on `libsvtav1` fallback (plus real FFmpeg test with 1-frame backwards PTS); confirm tests fail.
 2. **Green Phase:** Implement changes in `src/policy.js` and `scripts/build.py`, rebuild `flow.json` via `python3 scripts/build.py`.
 3. **Verify:** Run `python3 scripts/stage_signatures.py --check-isolation` and `make check` (`build`, `test:coverage` at 100% lines / 100% functions / >=95% branches, `git diff --check`).
+
+---
+
+# V16.25 Production Fixes: `setts` DTS-Only Filter & `verifySampledPrefixTimestampsWithBestEffort` Lookahead
+
+## Root Cause Diagnosis (From Production `JobReports` & `database.db`)
+All 3 files currently in `Transcode error` in production failed **after** commit `07c0291` (`2026-12-16T04:58:00Z`), whereas earlier failures (`Cars 2`, `Doctor Who S14E03`, `Irregular at Magic High School S01E04`) were already resolved and succeeded on re-run, and `The Walking Dead` / `Prince of Tennis` / `Ace of Diamond` are genuine `[Source media corruption]` detections.
+
+1. **`l9AoMn4` (`Yellow Mirror (2026) [DSNP][WEBDL-1080p][EAC3 5.1]-STRiKES.mkv`) — Regression from `07c0291`:**
+   - Source has ~51 consecutive frames with duplicate `pts=1513.554000, dts=1513.554000` at packets `36298..36301`.
+   - `av1_qsv` hit `Non-monotonic DTS` and fell back to `libsvtav1` CRF 28 with `monotonicVideoTs = true`.
+   - The `07c0291` `setts` filter clamped **both** `PTS` and `DTS` (`pts=max(PTS,PREV_OUTPTS+1):dts=max(DTS,PREV_OUTDTS+1)`). Clamping `PTS` turned the 51 duplicate-PTS frames into a `+1 ms`/frame ramp (`+0.051s` at frame `36300`), exceeding `compareVideoTimestamps` `0.050s` tolerance and rejecting the candidate (`Video presentation timestamp differs at frame 36300 by 0.051s`), while also risking B-frame PTS corruption in DTS-ordered bitstream filters.
+   - Verified in production container on `Yellow Mirror` (`1510s–1520s`): DTS-only `setts` (`setts=dts=if(eq(DTS\,NOPTS)\,NOPTS\,if(gt(N\,0)\,max(DTS\,PREV_OUTDTS+1)\,DTS))`) passes muxing with exit `0` on **both** `libsvtav1` and `av1_qsv` without shifting `PTS`.
+2. **`n8jp5Wm` (`Fast X (2023) ...-BHDStudio.mp4`) & `ubCYcTA` (`Luca (2021) ...-BHDStudio.mp4`) — Pre-existing Bug in `verifySampledPrefixTimestampsWithBestEffort`:**
+   - Both MP4 sources have out-of-order `ctts` PTS in the first few frames (e.g. `Fast X` frame 3 `0.062542s`, frame 5 `0.104250s`), triggering `verifySampledPrefixTimestampsWithBestEffort` (`mismatchIdx = 4 < 120`).
+   - `verifySampledPrefixTimestampsWithBestEffort` runs `ffprobe -read_intervals %+#32 -show_frames` (`prefixCount = 32`) and overwrites `patchedTimestamps[0..31]`.
+   - Because `ffprobe -read_intervals %+#32` stops reading packets at index 32 and flushes the HEVC B-frame reorder buffer, trailing B-frames at indices `30`–`31` are dropped and `bestEffort[31]` jumps ahead to `1.376375s` (`+0.083s` on `Fast X`) or `1.418083s` (`+0.125s` on `Luca`).
+   - Verified in production container: reading `%+#48` (`prefixCount + 16` lookahead) yields exact `best_effort_timestamp_time = 1.292958s` at index `31` on both `Fast X` and `Luca`.
+
+## Change Categorization
+- **Bug Fixes (1 Regression + 1 Pre-existing Bug; In-Place Behavioral Fix):**
+  - No flow topology, output handles, or env var changes. Restores intended validation and `Non-monotonic DTS` fallback behavior.
+
+## Files Affected
+- [`src/policy.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/policy.js):
+  - Update `verifySampledPrefixTimestampsWithBestEffort` to request `readCount = Math.min(sourceFrameScan.timestamps.length, prefixCount + 16)` via `-read_intervals %+#${readCount}`, require `bestEffort.length >= prefixCount`, and only patch indices `0 .. prefixCount - 1` into `patchedTimestamps` so `-read_intervals` tail B-frame truncation never corrupts the patched prefix.
+- [`scripts/build.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build.py):
+  - Change `monotonicVideoTs` `setts` filter to DTS-only (`setts=dts=if(eq(DTS\,NOPTS)\,NOPTS\,if(gt(N\,0)\,max(DTS\,PREV_OUTDTS+1)\,DTS))`) so `PTS` is never shifted or reordered.
+  - Stale quarantined candidates (e.g. `Yellow Mirror`) are retired automatically: the `encode` stage signature hash changes with `runFfmpeg`, so no extra retire logic is required; `Fast X`/`Luca` candidates are likewise re-encoded or revalidated per signature.
+- [`tests/policy.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/policy.test.js), [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js), [`tests/integration.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/integration.test.js):
+  - Add TDD tests for `verifySampledPrefixTimestampsWithBestEffort` `+16` lookahead & `prefixCount`-bounded patching, DTS-only `setts` filter string & FFmpeg integration with duplicate-PTS frames, and preflight retirement of `svt_av1_encode` `frame >= 120` candidates.
+- [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json):
+  - Rebuild deterministically via `make check`.
+
+## Step-by-Step Execution Path (TDD)
+1. **Red Phase:** Add failing unit/flow/integration tests in `tests/policy.test.js`, `tests/flow.test.js`, and `tests/integration.test.js`; confirm they fail.
+2. **Green Phase:** Update `src/policy.js` and `scripts/build.py`, rebuild `flow.json` via `python3 scripts/build.py`.
+3. **Verify:** Run `python3 scripts/stage_signatures.py --check-isolation` and `make check` (`build`, `test:coverage`, `git diff --check`).
+
+---
+
+# V16.26 Production Fixes: `-avoid_negative_ts make_non_negative` & Incomplete Static HDR Diagnostic
+
+## Root Cause Diagnosis (From Production `JobReports`, `database.db`, and Live Container Repro)
+Production (`ArcAV1_SinglePass_UnattendedV15`, last deployed `2026-12-16T04:58:18Z` = commit `07c0291`) has **6 files** currently in `Transcode error` plus 3 deleted `The Prince of Tennis` files:
+- **Already diagnosed in uncommitted V16.25 (not yet deployed):** `Yellow Mirror (2026)` (`l9AoMn4`, `07c0291` `setts` PTS+DTS regression), `Luca (2021)` (`ubCYcTA`), `Fast X (2023)` (`n8jp5Wm`, `verifySampledPrefixTimestampsWithBestEffort` tail truncation).
+- **Genuine source corruption (correctly blocklisted & deleted by Sonarr Anime):** `The Prince of Tennis` `S05E16` (`TqLC4uh`), `S01E07` (`HN3dsnb`), `S05E11` (`VRYyWdZ`) — H.264 `Invalid NAL unit size` / `non-existing PPS 1 referenced`.
+- **NEW Flow Bug — `D9wGloJ` (`Grey's Anatomy - S03E13 - Great Expectations WEBDL-1080p Proper.mkv`, `2026-12-19T01:15Z`):**
+  - Source has video `start_time=0.000s`, EAC3 audio `start_time=0.200s` (first packet `0.195s` with `skip_samples=256`), and first subtitle at `6.382s`.
+  - With `av1_qsv -look_ahead_depth 40`, audio packets enter the Matroska muxer before `video[0]`. Unconditional `-avoid_negative_ts make_zero` computes offset `-200 ms` from audio, shifting audio to `-0.005s` and video `0..4` to `-0.201..-0.033s`. Matroska logs `Packets poorly interleaved, failed to avoid negative timestamp -200 in stream 0.` and corrupts the first 5 frames (`0.000, 0.042, 0.084, 0.126, 0.168, 0.009...` → `0.075s` PTS error at frame 3).
+  - Verified in production container: `-avoid_negative_ts make_non_negative` preserves `V=0.000,0.042,0.083...` and `A=0.195...` with zero warnings, while still shifting genuinely negative inputs non-negative.
+- **NEW Diagnostic Clarity Issue — `kbyMEZE` (`Game of Thrones - S03E09`, `2026-12-19T20:44Z`) & `pfQVIBp` (`Game of Thrones - S02E03`, `2026-12-20T01:49Z`):**
+  - Both AV1 HDR10 sources carry luminance-only mastering display metadata (`min_luminance=2568559/1284279439`, `max_luminance=1000/1`) missing all 8 CIE chromaticities and MaxCLL/MaxFALL in both FFprobe and MediaInfo. Holding them is correct (never invent chromaticities), but `collectHdrFrameStatic` set `info.conflict=true` without distinguishing incomplete metadata, producing the misleading message `Conflicting or changing static HDR metadata in decoded frames`.
+
+## Change Categorization
+- **Bug Fix (`make_non_negative`, pre-existing bug) & Diagnostic Improvement (`incomplete` static HDR message; in-place, preserves hold strictness):**
+  - No flow topology, output handle, or env var changes.
+
+## Files Affected
+- [`scripts/build.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build.py): Patch `"-avoid_negative_ts", "make_zero",` to `"-avoid_negative_ts", "make_non_negative",` inside `arc_av1_monolithic`.
+- [`src/policy.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/policy.js): Set `info.incomplete=true` alongside `info.conflict=true` when mastering display or CLL side data is missing required numeric fields in `collectHdrFrameStatic`, and throw `'Static HDR metadata is incomplete in decoded frames'` in `failOnKnownFrameMismatch` and `normalizeIntroMasteringSplice`.
+- [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js), [`tests/policy.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/policy.test.js), [`tests/integration.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/integration.test.js): Add TDD regression tests.
+- [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json): Rebuild deterministically via `make check`.
+
+---
+
+# V16.27 Execution Plan: Route SVT-AV1 Encodes to CPU Worker Slot (`GPU: 2` + `CPU: 1`)
+
+## Goal
+Allow a single Tdarr node configured as `Transcode: CPU: 1, GPU: 2` (with *"Allow GPU workers to do CPU tasks"* = **OFF**) to run at most **2 concurrent Arc QSV jobs** on GPU worker slots and at most **1 concurrent `libsvtav1` CPU encode** on the CPU worker slot, freeing the GPU slot immediately when a file needs SVT-AV1 instead of blocking a GPU slot or letting 3 SVT-AV1 encodes peg the CPU simultaneously.
+
+## Change Categorization
+- **Feature Addition (Backward-Compatible behind `TDARR_SVT_REQUIRE_CPU`? — TBD by user):**
+  - Default proposed: **opt-in via env var `TDARR_SVT_REQUIRE_CPU=1`** (or always-on in-place if user confirms). When `TDARR_SVT_REQUIRE_CPU` is disabled or `args.workerType` is absent (unit tests / older Tdarr), existing inline SVT-AV1 behavior is unchanged.
+  - Changes flow graph topology by adding two `Community/tagsRequeue` v1.0.0 nodes wired to new `arc_av1_monolithic` output handles (`5` = GPU→CPU, `6` = CPU→GPU).
+
+## Queue / Concurrency Behavior (No Failure on Contention)
+- When a 2nd SVT-AV1 file triggers requeue while the 1 CPU slot is busy:
+  1. GPU worker persists source prechecks (`persistPrechecks(sourcePrecheckRef, true)`), removes its job scratch dir, releases its `cache_reservation`, closes `originalGuardFd` (via `finally`), and exits on `outputNumber: 5`.
+  2. `requeue_cpu` (`tagsRequeue`, `basicQueueTags: "requireCPU"`) places the file in Tdarr's **Staging Queue** — it does **not** fail, sends **no** Discord failure alert, and triggers **no** Arr search.
+  3. The GPU slot is immediately freed for the next QSV job.
+  4. When the CPU slot finishes the 1st SVT-AV1 job, Tdarr pulls the 2nd `requireCPU` job from Staging Queue, re-opens and re-verifies the original file against `original_snapshot` (safe across Mover relocations), reuses saved source prechecks, reserves fresh cache space, runs `libsvtav1`, validates, and replaces.
+- **Staged File Limit note:** Staged `requireCPU` files count toward Tdarr Server's Staged File Limit (default often `100`); increase in Tdarr Server settings if large bursts of SVT-AV1 files are expected.
+
+## Architecture & Flow Graph
+```text
+input_load_file -> timer_flow_start -> arc_av1_monolithic
+  handle 1 -> original_recheck -> replace_original -> cleanup_success -> notify_arr -> discord_success
+  handle 2 -> cleanup_failure -> notify_arr_iso -> notify_failure -> (fail_flow | handled_end)
+  handle 3 -> notify_arr_iso -> notify_failure -> (fail_flow | handled_end)
+  handle 4 -> already_completed -> handled_end
+  handle 5 -> requeue_cpu (tagsRequeue: requireCPU) -> arc_av1_monolithic
+  handle 6 -> requeue_gpu (tagsRequeue: requireGPU) -> arc_av1_monolithic
+```
+*(Note: internal CPU→GPU bounce on handle `6` avoids forcing an extra requeue hop for normal jobs when GPU slots pick them up, and guarantees the 1 CPU slot never steals a normal QSV file from the 2 GPU slots. If live testing shows `tagsRequeue` restarts from `inputFile` instead of resuming at the next wired node, the flow still works identically because `args.variables.user.svt_require_cpu` persists across requeue.)*
+
+## Worker-Routing State (`args.variables.user`)
+- `svt_require_cpu`: `{ active: true, reason: 'proactive_green_y_clamp' | 'non_monotonic_dts' | 'reactive_green_y_clamp', sourcePath: originalPath }`
+  - Bound to `sourcePath` so a stale variable from another file is ignored and cleared.
+  - Cleared automatically on success/failure or when `sourcePath !== originalPath`.
+  - Never requeues twice: if already running on `args.workerType === 'transcodecpu'`, executes `libsvtav1` directly.
+
+## All SVT-AV1 Entry Points Covered
+1. **CPU slot picking up a normal job** (`workerType === 'transcodecpu'` and no matching `svt_require_cpu`):
+   - Before probing/encoding/reserving cache, return `outputNumber: 6` → `requeue_gpu` (`requireGPU`).
+2. **Proactive green-y clamp avoidance** (`scripts/build.py:1145`, `qsvHdrClampRetryEligible`):
+   - On `transcodegpu`, after source prechecks complete (and before encoding), call `handoffToCpuWorker('proactive_green_y_clamp')` → `outputNumber: 5`.
+   - On `transcodecpu` with `svt_require_cpu`, skip QSV and run `libsvtav1` CRF 28 directly (reusing cached source prechecks).
+3. **Reactive QSV `Non-monotonic DTS` fallback** (`scripts/build.py:1292`):
+   - On `transcodegpu`, instead of spawning `libsvtav1` inline, call `handoffToCpuWorker('non_monotonic_dts')` → `outputNumber: 5`.
+   - On `transcodecpu` with `reason === 'non_monotonic_dts'`, skip QSV and go straight to `libsvtav1` CRF 28 with `monotonicVideoTs = true`.
+4. **Reactive QSV green-y clamp validation retry** (`scripts/build_validation.py:47`, `validateQsvWithSvtHdrClampFallback`):
+   - On `transcodegpu`, throw sentinel error `{ code: 'SVT_REQUIRE_CPU_REQUEUE', svtReason: 'reactive_green_y_clamp' }` from `encodeSvtFallback`; `arc_av1_monolithic` catches it and returns `await handoffToCpuWorker('reactive_green_y_clamp')` (`outputNumber: 5`).
+   - On `transcodecpu` with `reason === 'reactive_green_y_clamp'`, skip QSV and run `libsvtav1` CRF 28 directly.
+5. **Quarantined `svt_av1_encode` revalidation** (`scripts/build.py:1324`):
+   - Runs validation only (no `libsvtav1` encode); stays on GPU worker slot (no unnecessary requeue).
+
+## Exact Handoff Cleanup (`handoffToCpuWorker`)
+Must run cleanly inside `arc_av1_monolithic` before returning `outputNumber: 5`:
+1. Persist source prechecks if `sourcePrecheckRef` is available (`persistPrechecks(sourcePrecheckRef, true)`) so the CPU worker skips re-scanning source video/audio/HDR.
+2. Call `cleanupChapters()`.
+3. Delete partial candidate `outputPath` and remove `safety_temp_dir` (same safety guard as `cleanup_failure`: only when basename matches `/^tdarr-av1-[a-zA-Z0-9_-]+$/`).
+4. Call `await releaseCapacity(args.variables.user.cache_reservation)` and delete `cache_reservation`, `safety_temp_dir`, `safety_temp_output`.
+5. Delete `args.variables.user.failure_reason` and `args.variables.user.validation_report` so no stale failure state leaks.
+6. Set `args.variables.user.svt_require_cpu = { active: true, reason, sourcePath: originalPath }`.
+7. Log clear handoff message (`[Worker routing] Requeuing SVT-AV1 (${reason}) to CPU worker slot.`) and return `{ outputFileObj: args.inputFileObj, outputNumber: 5, variables: args.variables }`.
+8. `finally` block closes `originalGuardFd` automatically.
+
+## Files Affected
+- [`scripts/build.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build.py):
+  - Hoist `let sourcePrecheckRef = null;` outside the precheck `try` block (`line 691`) so `handoffToCpuWorker` can reuse it.
+  - Add `svtRequireCpuEnabled` helper (checks `TDARR_SVT_REQUIRE_CPU` if gated + requires `args.workerType === 'transcodecpu' || args.workerType === 'transcodegpu'`).
+  - Add CPU→GPU early bounce (`outputNumber: 6`) before heavy work when `workerType === 'transcodecpu'` and no matching `svt_require_cpu`.
+  - Add `handoffToCpuWorker(reason)` helper and wire proactive (#2), reactive DTS (#3), and caught `SVT_REQUIRE_CPU_REQUEUE` (#4) handoffs.
+  - Skip QSV attempt and jump directly to `libsvtav1` (setting `monotonicVideoTs = true` when `reason === 'non_monotonic_dts'`) when `svtRequireCpuState?.active` is true on `transcodecpu`.
+  - Append `requeue_cpu` and `requeue_gpu` (`sourceRepo: 'Community'`, `pluginName: 'tagsRequeue'`, `version: '1.0.0'`, `inputsDB: { useBasicQueueTags: 'true', basicQueueTags: 'requireCPU' | 'requireGPU', customQueueTags: '' }`) and edges for handles `5` and `6`.
+  - Clear `args.variables.user.svt_require_cpu` on terminal outcomes (or stale `sourcePath` mismatch).
+- [`scripts/build_validation.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build_validation.py):
+  - In `encodeSvtFallback`, throw `SVT_REQUIRE_CPU_REQUEUE` sentinel error when `shouldRequeueSvtToCpu()` is true instead of encoding `libsvtav1` on a GPU slot.
+- [`src/policy.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/policy.js):
+  - **No changes required** (keeps `src/policy.js` pure and stage signature hashes isolated).
+- [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js):
+  - Verify `requeue_cpu` / `requeue_gpu` nodes, `basicQueueTags`, and handle `5`/`6` edges exist in `flow.json`.
+  - Verify all 3 SVT-AV1 paths hand off on `transcodegpu` and never requeue twice on `transcodecpu`.
+  - Verify `handoffToCpuWorker` persists prechecks, removes temp dir, releases `cache_reservation`, and clears `failure_reason`.
+  - Verify CPU→GPU bounce on handle `6` when `!svt_require_cpu`.
+  - Verify missing `args.workerType` (legacy/unit test) or disabled flag falls back to inline SVT-AV1.
+- [`tests/integration.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/integration.test.js):
+  - Behavioral tests executing the built engine with mocked `args.workerType`:
+    - GPU slot + proactive green-y clamp → `outputNumber: 5`, `svt_require_cpu.reason === 'proactive_green_y_clamp'`, reservation released, precheck saved.
+    - CPU slot + normal QSV file → `outputNumber: 6`.
+    - CPU slot + `svt_require_cpu` (`non_monotonic_dts`) → skips QSV, runs `libsvtav1` with monotonic `setts`, succeeds cleanly.
+    - GPU slot + reactive `Non-monotonic DTS` → `outputNumber: 5`, `reason === 'non_monotonic_dts'`.
+    - GPU slot + reactive green-y clamp validation retry → `outputNumber: 5`, `reason === 'reactive_green_y_clamp'`.
+- [`README.md`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/README.md):
+  - Document `Transcode: CPU: 1, GPU: 2` node config, *"Allow GPU workers to do CPU tasks"* = OFF, Staged File Limit note, and `TDARR_SVT_REQUIRE_CPU` (if gated).
+- [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json):
+  - Regenerate deterministically via `make check`.
+
+## Step-by-Step Execution Path (TDD)
+1. **Red Phase:** Add failing flow-contract and mocked-worker integration tests in `tests/flow.test.js` and `tests/integration.test.js`; confirm they fail.
+2. **Green Phase:** Implement `handoffToCpuWorker`, CPU→GPU bounce, proactive/reactive requeue triggers, and `tagsRequeue` graph nodes/edges in `scripts/build.py` and `scripts/build_validation.py`. Rebuild `flow.json`.
+3. **Verify:** Run `python3 scripts/stage_signatures.py --check-isolation` and `make check` (`build`, `test:coverage`, `git diff --check`).
+4. **Live Smoke Check (User/Node):** On the single Tdarr node, set `Transcode: CPU: 1, GPU: 2`, turn *"Allow GPU workers to do CPU tasks"* = **OFF**, import rebuilt `flow.json`, and verify 1 SVT-AV1 file + 2 QSV files run concurrently with a 2nd SVT-AV1 file waiting cleanly in Staging Queue (and verify whether `tagsRequeue` resumes directly at `arc_av1_monolithic` or restarts from `inputFile`).
