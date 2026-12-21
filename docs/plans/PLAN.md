@@ -1338,7 +1338,7 @@ Allow a single Tdarr node configured as `Transcode: CPU: 1, GPU: 2` (with *"Allo
 - **Feature Addition (In-Place, User-Confirmed):**
   - Always-on whenever `args.workerType` is `'transcodecpu'` or `'transcodegpu'`. When `args.workerType` is absent (unit tests / older Tdarr), existing inline SVT-AV1 behavior is unchanged.
   - Exposes `TDARR_SVT_LP` (integer `1–16`, default `6` tuned for the 16-logical-CPU Unraid host running `CPU: 1, GPU: 2`). Replaces hardcoded `lp=4` in both HDR and SDR `libsvtav1` calls and includes `svtLp` in `currentEncodeSignature`.
-  - Changes flow graph topology by adding two `Community/tagsRequeue` v1.0.0 nodes wired to new `arc_av1_monolithic` output handles (`5` = GPU→CPU, `6` = CPU→GPU).
+  - Changes flow graph topology by adding one `Community/tagsRequeue` v1.0.0 node (`requeue_cpu`, `basicQueueTags: "requireCPU"`) wired to `arc_av1_monolithic` handle `5`. (Removed `requeue_gpu` / handle `6` bounce so the idle CPU slot runs normal QSV directly instead of flooding Staging Queue with `requireGPU` entries.)
 
 ## Queue / Concurrency Behavior (No Failure on Contention)
 - When a 2nd SVT-AV1 file triggers requeue while the 1 CPU slot is busy:
@@ -1356,9 +1356,8 @@ input_load_file -> timer_flow_start -> arc_av1_monolithic
   handle 3 -> notify_arr_iso -> notify_failure -> (fail_flow | handled_end)
   handle 4 -> already_completed -> handled_end
   handle 5 -> requeue_cpu (tagsRequeue: requireCPU) -> arc_av1_monolithic
-  handle 6 -> requeue_gpu (tagsRequeue: requireGPU) -> arc_av1_monolithic
 ```
-*(Note: internal CPU→GPU bounce on handle `6` avoids forcing an extra requeue hop for normal jobs when GPU slots pick them up, and guarantees the 1 CPU slot never steals a normal QSV file from the 2 GPU slots. If live testing shows `tagsRequeue` restarts from `inputFile` instead of resuming at the next wired node, the flow still works identically because `args.variables.user.svt_require_cpu` persists across requeue.)*
+*(No `requeue_gpu` / handle `6`: Tdarr has no toggle to stop an idle CPU slot from pulling fresh untagged files from the main queue, so bouncing non-SVT files to `requireGPU` would flood Staging Queue up to the Staged File Limit. Letting the CPU slot run normal QSV keeps all 3 slots busy with zero `requireGPU` churn; only real SVT-AV1 jobs enter Staging Queue, and at most 1 SVT-AV1 runs at a time.)*
 
 ## Worker-Routing State (`args.variables.user`)
 - `svt_require_cpu`: `{ active: true, reason: 'proactive_green_y_clamp' | 'non_monotonic_dts' | 'reactive_green_y_clamp', sourcePath: originalPath }`
@@ -1368,7 +1367,7 @@ input_load_file -> timer_flow_start -> arc_av1_monolithic
 
 ## All SVT-AV1 Entry Points Covered
 1. **CPU slot picking up a normal job** (`workerType === 'transcodecpu'` and no matching `svt_require_cpu`):
-   - Before probing/encoding/reserving cache, return `outputNumber: 6` → `requeue_gpu` (`requireGPU`).
+   - Runs normal `av1_qsv` directly (no Staging Queue bounce). If a `requireCPU` SVT-AV1 job is already queued in Staging, the CPU slot pulls it next once free.
 2. **Proactive green-y clamp avoidance** (`scripts/build.py:1145`, `qsvHdrClampRetryEligible`):
    - On `transcodegpu`, right after `await precheckRetainedSourceAudio();` and before `reserveCapacity`, call `handoffToCpuWorker('proactive_green_y_clamp')` → `outputNumber: 5`.
    - On `transcodecpu` with `svt_require_cpu`, skip QSV and run `libsvtav1` CRF 28 directly (reusing cached source prechecks).

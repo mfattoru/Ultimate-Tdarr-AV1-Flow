@@ -102,7 +102,7 @@ To prevent multiple concurrent `libsvtav1` encodes from pegging the host CPU whi
 - **Allow GPU workers to do CPU tasks:** **OFF** (otherwise GPU slots will pick up `requireCPU` SVT-AV1 jobs)
 - **Staged File Limit** (Tdarr Server settings): raise above the default `100` if large bursts of SVT-AV1 jobs may wait in Staging Queue simultaneously
 
-The flow automatically routes normal QSV jobs to GPU slots (`tagsRequeue`: `requireGPU`) and hands off proactive green-y clamp, reactive `Non-monotonic DTS`, and reactive green-y clamp SVT-AV1 fallbacks to the single CPU slot (`tagsRequeue`: `requireCPU`). Source prechecks are saved before handoff so the CPU slot skips re-scanning; additional SVT-AV1 jobs wait cleanly in Tdarr's Staging Queue without failing or blocking GPU slots. If a `requireCPU` job lands back on a GPU slot, the flow logs a warning and runs SVT-AV1 inline to avoid a requeue loop.
+The flow lets the single CPU slot run normal Arc QSV jobs when idle (avoiding `requireGPU` bounces that would flood Tdarr's Staging Queue). Whenever a GPU slot hits a proactive green-y clamp, reactive `Non-monotonic DTS`, or reactive green-y clamp SVT-AV1 fallback, it hands off to the single CPU slot (`tagsRequeue`: `requireCPU`) so at most **1** `libsvtav1` encode runs concurrently. Source prechecks are saved before handoff so the CPU slot skips re-scanning; additional SVT-AV1 jobs wait cleanly in Tdarr's Staging Queue without failing or blocking GPU slots. If a `requireCPU` job lands back on a GPU slot, the flow logs a warning and runs SVT-AV1 inline to avoid a requeue loop.
 
 ## Progress and scratch space
 

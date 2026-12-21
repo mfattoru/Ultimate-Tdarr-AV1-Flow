@@ -529,10 +529,6 @@ one('  // 2. Stream Probing', '''  const saveOriginalSnapshot = (stat, realPath,
     }
     return true;
   };
-  if (currentWorkerType === 'transcodecpu' && !svtRequireCpuState) {
-    log('[Worker routing] CPU worker slot picked up a non-SVT job; requeuing to GPU worker slot.');
-    return { outputFileObj: args.inputFileObj, outputNumber: 6, variables: args.variables };
-  }
   const getSvtLpCount = () => {
     const raw = process.env.TDARR_SVT_LP;
     if (raw === undefined || String(raw).trim() === '') return 6;
@@ -1777,12 +1773,9 @@ flow['flowEdges'].append({'source':'arc_av1_monolithic','sourceHandle':'4','targ
 flow['flowPlugins'].append({'name':'End handled notice','sourceRepo':'Community','pluginName':'customFunction','version':'1.0.0','inputsDB':{'code':'module.exports = async args => ({outputFileObj:args.inputFileObj,outputNumber:1,variables:args.variables});'},'fpEnabled':True,'id':'handled_end','position':{'x':1740,'y':850}})
 flow['flowEdges'].append({'source':'already_completed','sourceHandle':'1','target':'handled_end','targetHandle':None,'id':'edge_already_processed_end'})
 flow['flowPlugins'].append({'name':'Requeue to CPU Worker (SVT-AV1)','sourceRepo':'Community','pluginName':'tagsRequeue','version':'1.0.0','inputsDB':{'useBasicQueueTags':'true','basicQueueTags':'requireCPU','customQueueTags':''},'fpEnabled':True,'id':'requeue_cpu','position':{'x':1020,'y':120}})
-flow['flowPlugins'].append({'name':'Requeue to GPU Worker (Arc QSV)','sourceRepo':'Community','pluginName':'tagsRequeue','version':'1.0.0','inputsDB':{'useBasicQueueTags':'true','basicQueueTags':'requireGPU','customQueueTags':''},'fpEnabled':True,'id':'requeue_gpu','position':{'x':1020,'y':20}})
 flow['flowEdges'].extend([
  {'source':'arc_av1_monolithic','sourceHandle':'5','target':'requeue_cpu','targetHandle':None,'id':'edge_engine_requeue_cpu'},
  {'source':'requeue_cpu','sourceHandle':'1','target':'arc_av1_monolithic','targetHandle':None,'id':'edge_requeue_cpu_to_engine'},
- {'source':'arc_av1_monolithic','sourceHandle':'6','target':'requeue_gpu','targetHandle':None,'id':'edge_engine_requeue_gpu'},
- {'source':'requeue_gpu','sourceHandle':'1','target':'arc_av1_monolithic','targetHandle':None,'id':'edge_requeue_gpu_to_engine'},
 ])
 
 # Keep Arr endpoints and credentials in the node environment; never bake them into a flow export.

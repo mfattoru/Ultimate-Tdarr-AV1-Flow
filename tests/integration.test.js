@@ -1535,14 +1535,14 @@ test('V16.26 real FFmpeg delayed-audio encode preserves video and audio start ti
  for(let i=1;i<vPts.length;i++)assert.ok(vPts[i]>vPts[i-1],`video PTS must stay strictly increasing at frame ${i}: ${vPts[i-1]} -> ${vPts[i]}`);
 });
 
-test('V16.27 CPU worker slot bounces normal non-SVT job to GPU worker slot via output 6',async()=>{
+test('V16.27 CPU worker slot runs normal non-SVT QSV job directly without flooding Staging Queue',async()=>{
  const x=load();
  const a=argsFor(source,x.logs);
  a.workerType='transcodecpu';
  const r=await run(x,a);
- assert.equal(r.outputNumber,6,a.variables.user.failure_reason||x.logs.slice(-8).join('\n'));
- assert.equal(x.commands.length,0,'CPU bounce must happen before encoding or reserving cache');
- assert.equal(a.variables.user.cache_reservation,undefined,'CPU bounce must not leave a cache reservation');
+ assert.equal(r.outputNumber,1,a.variables.user.failure_reason||x.logs.slice(-8).join('\n'));
+ assert.ok(x.commands.some(c=>c.args.includes('av1_qsv')),'CPU slot must process normal QSV job directly');
+ assert.equal(x.commands.some(c=>c.args.includes('libsvtav1')),false,'normal job must stay on av1_qsv');
 });
 
 test('V16.27 GPU worker slot hands off proactive green-y clamp SVT-AV1 job to CPU slot via output 5 and persists prechecks',async()=>{

@@ -389,21 +389,18 @@ test('V16.24 engine synthesizes HDR10 metadata from Dolby RPU Level 6/9 when DV 
  assert.ok(engine.includes('hdrMasterOverride=preflightHdrMasterOverride;'),'post-scan DV reuse must propagate preflightHdrMasterOverride');
 });
 
-test('V16.27 flow wires tagsRequeue nodes for CPU/GPU worker routing and configurable TDARR_SVT_LP',()=>{
+test('V16.27 flow wires tagsRequeue requireCPU without flooding staging with requireGPU and exposes TDARR_SVT_LP',()=>{
  const requeueCpu=flow.flowPlugins.find(p=>p.id==='requeue_cpu');
  const requeueGpu=flow.flowPlugins.find(p=>p.id==='requeue_gpu');
  assert.ok(requeueCpu,'requeue_cpu node must exist');
- assert.ok(requeueGpu,'requeue_gpu node must exist');
+ assert.equal(requeueGpu,undefined,'requeue_gpu node must not exist to avoid flooding Staging Queue');
  assert.equal(requeueCpu.pluginName,'tagsRequeue');
- assert.equal(requeueGpu.pluginName,'tagsRequeue');
  assert.equal(requeueCpu.inputsDB.useBasicQueueTags,'true');
  assert.equal(requeueCpu.inputsDB.basicQueueTags,'requireCPU');
- assert.equal(requeueGpu.inputsDB.useBasicQueueTags,'true');
- assert.equal(requeueGpu.inputsDB.basicQueueTags,'requireGPU');
  assert.ok(flow.flowEdges.some(e=>e.source==='arc_av1_monolithic'&&e.sourceHandle==='5'&&e.target==='requeue_cpu'));
  assert.ok(flow.flowEdges.some(e=>e.source==='requeue_cpu'&&e.target==='arc_av1_monolithic'));
- assert.ok(flow.flowEdges.some(e=>e.source==='arc_av1_monolithic'&&e.sourceHandle==='6'&&e.target==='requeue_gpu'));
- assert.ok(flow.flowEdges.some(e=>e.source==='requeue_gpu'&&e.target==='arc_av1_monolithic'));
+ assert.equal(flow.flowEdges.some(e=>e.source==='arc_av1_monolithic'&&e.sourceHandle==='6'),false,'handle 6 bounce must not exist');
+ assert.equal(engine.includes('outputNumber: 6'),false,'CPU worker must not bounce non-SVT files to Staging Queue');
  assert.ok(engine.includes('const getSvtLpCount = () =>'),'engine must define getSvtLpCount()');
  assert.ok(engine.includes('process.env.TDARR_SVT_LP'),'getSvtLpCount must read TDARR_SVT_LP');
  assert.ok(engine.includes('svtLp,'),'currentEncodeSignature must include svtLp');
