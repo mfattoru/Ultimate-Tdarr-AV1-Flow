@@ -189,6 +189,7 @@ module.exports = async (args) => {
     reservationHeartbeatTimer=setInterval(heartbeatReservation,30000);
     if (reservationHeartbeatTimer.unref) reservationHeartbeatTimer.unref();
     const result=await runV6ArcJob(args);
+    if (result.outputNumber!==5 && result.outputNumber!==6) delete args.variables.user.svt_require_cpu;
     if (result.outputNumber===2) args.variables.user.failure_reason=([reason || fallbackReason,remuxDetail].filter(Boolean).join(' ') || 'Arc AV1 processing failed; inspect the Tdarr job log.').slice(0,1500);
     if (result.outputNumber===3) args.variables.user.failure_reason="Disc image removed; check the Arr rescan log.";
     return result;

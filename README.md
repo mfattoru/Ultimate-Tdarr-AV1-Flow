@@ -83,6 +83,7 @@ Configure these variables in the Tdarr node/container environment:
 | `TDARR_ARC_DEVICE` | Arc render device; defaults to `/dev/dri/renderD129`. |
 | `TDARR_QSV_ICQ` | Global QSV quality value; defaults to `22`. |
 | `TDARR_DECODE_THREADS` | CPU decode threads per job; defaults to `4`, accepted range `1–16`. `TDARR_PRECHECK_THREADS` is a compatibility alias. |
+| `TDARR_SVT_LP` | SVT-AV1 logical-processor hint (`lp=`) for software `libsvtav1` fallback encodes; defaults to `6` (tuned for a 16-logical-CPU host running `CPU: 1, GPU: 2`), accepted range `1–16`. |
 | `TDARR_FRAME_SCAN_MODE` | Frame scan mode: `sampled` (default, full-file packet `-show_packets` timeline for exact frame count/PTS parity + multi-point `-read_intervals` `-show_frames` sampling for interlace/color/HDR checks) or `full` (full-file CPU `-show_frames` decode). |
 | `TDARR_PREFER_RAM_CACHE` | Defaults to `0` (`false`): skip `/dev/shm` tmpfs and write scratch files directly to disk/NVMe cache paths (e.g., `/transcode_cache` mapped directly to `/mnt/cache/...` on Unraid to avoid `shfs` FUSE overhead). Set `1`/`true`/`yes`/`on` to prefer `/dev/shm` when host-RAM headroom allows. |
 | `TDARR_DISCORD_WEBHOOK` | Discord notification endpoint. |
@@ -92,6 +93,16 @@ Configure these variables in the Tdarr node/container environment:
 | `TDARR_ARR_DELETE_CORRUPT` | Defaults to `true`: after confirming source corruption and blocklisting the grabbed release, delete the corrupt file via Radarr/Sonarr so a replacement search downloads a different release cleanly. Set `false`/`0`/`no`/`off` to keep the original file on disk while still blocklisting and searching. |
 
 Unset Arr settings disable that target. The local `.env` is ignored by Git and does not load automatically in Tdarr; `.env.example` lists the variable names without values. Keep production secrets in the Tdarr node environment.
+
+### Single-node CPU/GPU worker routing (`CPU: 1, GPU: 2`)
+
+To prevent multiple concurrent `libsvtav1` encodes from pegging the host CPU while keeping two Arc QSV encodes running, configure the Tdarr node with:
+
+- `Transcode: CPU: 1, GPU: 2`
+- **Allow GPU workers to do CPU tasks:** **OFF** (otherwise GPU slots will pick up `requireCPU` SVT-AV1 jobs)
+- **Staged File Limit** (Tdarr Server settings): raise above the default `100` if large bursts of SVT-AV1 jobs may wait in Staging Queue simultaneously
+
+The flow automatically routes normal QSV jobs to GPU slots (`tagsRequeue`: `requireGPU`) and hands off proactive green-y clamp, reactive `Non-monotonic DTS`, and reactive green-y clamp SVT-AV1 fallbacks to the single CPU slot (`tagsRequeue`: `requireCPU`). Source prechecks are saved before handoff so the CPU slot skips re-scanning; additional SVT-AV1 jobs wait cleanly in Tdarr's Staging Queue without failing or blocking GPU slots. If a `requireCPU` job lands back on a GPU slot, the flow logs a warning and runs SVT-AV1 inline to avoid a requeue loop.
 
 ## Progress and scratch space
 

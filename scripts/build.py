@@ -508,6 +508,39 @@ one('  // 2. Stream Probing', '''  const saveOriginalSnapshot = (stat, realPath,
       return false;
     }
   };
+  const existingSvtRequeue = args.variables.user.svt_require_cpu;
+  const svtRequireCpuState = (
+    existingSvtRequeue &&
+    existingSvtRequeue.active === true &&
+    existingSvtRequeue.sourcePath === originalPath &&
+    ['proactive_green_y_clamp', 'non_monotonic_dts', 'reactive_green_y_clamp'].includes(existingSvtRequeue.reason)
+  ) ? existingSvtRequeue : null;
+  if (existingSvtRequeue && !svtRequireCpuState) delete args.variables.user.svt_require_cpu;
+  const currentWorkerType = args.workerType === 'transcodecpu' || args.workerType === 'transcodegpu' ? args.workerType : null;
+  let svtRequeueLoopWarned = false;
+  const shouldRequeueSvtToCpu = () => {
+    if (currentWorkerType !== 'transcodegpu') return false;
+    if (svtRequireCpuState?.active) {
+      if (!svtRequeueLoopWarned) {
+        svtRequeueLoopWarned = true;
+        log('[Worker routing] Job requested requireCPU but landed on a GPU worker slot (check "Allow GPU workers to do CPU tasks" = OFF); running SVT-AV1 inline to avoid a requeue loop.');
+      }
+      return false;
+    }
+    return true;
+  };
+  if (currentWorkerType === 'transcodecpu' && !svtRequireCpuState) {
+    log('[Worker routing] CPU worker slot picked up a non-SVT job; requeuing to GPU worker slot.');
+    return { outputFileObj: args.inputFileObj, outputNumber: 6, variables: args.variables };
+  }
+  const getSvtLpCount = () => {
+    const raw = process.env.TDARR_SVT_LP;
+    if (raw === undefined || String(raw).trim() === '') return 6;
+    const value = String(raw).trim();
+    const lp = Number(value);
+    if (!Number.isSafeInteger(lp) || lp < 1 || lp > 16) throw Error('TDARR_SVT_LP must be an integer from 1 to 16');
+    return lp;
+  };
   delete args.variables.user.quarantine_entry;
   delete args.variables.user.source_precheck_entry;
   if (forceFreshRequested) {
@@ -620,9 +653,10 @@ one('  const vCodec = (mainVideo.codec_name || "").toLowerCase();', '''  const m
     log(args.variables.user.failure_reason);
     return {outputFileObj:args.inputFileObj,outputNumber:2,variables:args.variables};
   }
-  let selectedQuality, missingSourceSar=false, infoSquarePixels=false, frameScanMode='full';
+  let selectedQuality, svtLp=6, missingSourceSar=false, infoSquarePixels=false, frameScanMode='full';
   try {
     selectedQuality=selectQualityValue();
+    svtLp=getSvtLpCount();
     frameScanMode=getFrameScanMode();
     frameScanMode=resolveSourceFrameScanMode(inputPath,args.inputFileObj?.ffProbeData?.format?.format_name,mainVideo,frameScanMode);
     shouldPreferRamCache();
@@ -641,7 +675,7 @@ one('  const vCodec = (mainVideo.codec_name || "").toLowerCase();', '''  const m
     log(args.variables.user.failure_reason);
     return {outputFileObj:args.inputFileObj,outputNumber:2,variables:args.variables};
   }
-  if (!quarantinedCandidate && !ensureGpuDeviceAccessible()) {
+  if (!quarantinedCandidate && !svtRequireCpuState && !ensureGpuDeviceAccessible()) {
     return {outputFileObj:args.inputFileObj,outputNumber:2,variables:args.variables};
   }
   let hybridPreflight='not_hybrid';
@@ -654,23 +688,61 @@ one('  const vCodec = (mainVideo.codec_name || "").toLowerCase();', '''  const m
     args.variables.user.failure_reason=reason;log(reason);
     return {outputFileObj:args.inputFileObj,outputNumber:2,variables:args.variables};
   }
-  let toolVersions=null,sourceVideoSignature=null,sourceAudioSignature=null,sourceHdrSignature=null,precheckResult=null,cachedFrameScan=null,cachedAudioPrecheck=null,cachedHdrPreflight=null;
+  let toolVersions=null,sourceVideoSignature=null,sourceAudioSignature=null,sourceHdrSignature=null,precheckResult=null,cachedFrameScan=null,cachedAudioPrecheck=null,cachedHdrPreflight=null,sourcePrecheckRef=null;
   let didRunVideoPrecheck=false,didRunAudioPrecheck=false,didRunHdrPrecheck=false,hdrPreflightToSave=null;
-  const resolveSourcePrecheckRef=async()=>{
+  const resolveSourcePrecheckRef=async({allowCreate=false}={})=>{
     if(quarantinedCandidate)return quarantinedCandidate;
     if(retiredCandidatePrecheckRef)return retiredCandidatePrecheckRef;
     try {
-      const qRoot=fs.realpathSync(quarantineRootForJob);
-      const qDir=path.join(qRoot,'tdarr-av1-quarantine');
+      const qRoot=quarantineRootPath(quarantineRootForJob);
+      quarantineAssertOutsideLibraries(qRoot,quarantineLibraryRoots);
+      const qDir=allowCreate?quarantineEnsureDirectory(qRoot):path.join(qRoot,'tdarr-av1-quarantine');
       const sKey=require('crypto').createHash('sha256').update(originalSnapshot.realPath).digest('hex');
-      const matches=fs.readdirSync(qDir).filter(name=>name.startsWith(`${sKey}-`) && /^[a-f0-9]{64}-[a-f0-9]{64}\\.prechecks\\.gz$/.test(name));
-      if(!matches.length)return null;
+      if(!allowCreate){
+        const matches=fs.readdirSync(qDir).filter(name=>name.startsWith(`${sKey}-`) && /^[a-f0-9]{64}-[a-f0-9]{64}\\.prechecks\\.gz$/.test(name));
+        if(!matches.length)return null;
+      }
       const sourceHash=await hashFileAsync(originalSnapshot.realPath,{
         minIntervalMs:1500,
         onProgress:info=>reportWorkerProgress(args.updateWorker,{percentage:Number((0.1+0.38*(info.ratio||0)).toFixed(2)),fps:0,status:"Preparing: verifying source precheck cache"},initialWorkerProgressDetails)
       });
       return {root:qRoot,quarantineRoot:qDir,sourceKey:sKey,sourceHash};
     } catch(_) { return null; }
+  };
+  let persistPrechecksFn=null;
+  const handoffToCpuWorker=async(reason)=>{
+    if(typeof persistPrechecksFn==='function'){
+      try {
+        const ref=sourcePrecheckRef || await resolveSourcePrecheckRef({allowCreate:true});
+        if(ref){
+          sourcePrecheckRef=ref;
+          persistPrechecksFn(ref,true);
+        }
+      } catch(err) {
+        log(`[Precheck cache] Could not persist source prechecks before CPU handoff: ${err.message || err}`);
+      }
+    }
+    const tempDir=args.variables?.user?.safety_temp_dir, tempOutput=args.variables?.user?.safety_temp_output;
+    try {
+      if(typeof tempDir==='string' && path.isAbsolute(tempDir) && /^tdarr-av1-[a-zA-Z0-9_-]+$/.test(path.basename(tempDir))){
+        if(typeof tempOutput==='string' && path.dirname(tempOutput)===tempDir && fs.existsSync(tempOutput)) fs.unlinkSync(tempOutput);
+        fs.rmSync(tempDir,{recursive:true,force:true});
+      }
+    } catch(err) {
+      log(`[Cache cleanup] Could not clean job cache before CPU handoff: ${err.message || err}`);
+    }
+    if(args.variables?.user?.cache_reservation){
+      try { await releaseCapacity(args.variables.user.cache_reservation); }
+      catch(err) { log(`[Cache reservation] Release failed during CPU handoff: ${err.message || err}`); }
+      delete args.variables.user.cache_reservation;
+    }
+    delete args.variables.user.safety_temp_dir;
+    delete args.variables.user.safety_temp_output;
+    delete args.variables.user.failure_reason;
+    delete args.variables.user.validation_report;
+    args.variables.user.svt_require_cpu={active:true,reason,sourcePath:originalPath};
+    log(`[Worker routing] Requeuing SVT-AV1 (${reason}) to CPU worker slot.`);
+    return {outputFileObj:args.inputFileObj,outputNumber:5,variables:args.variables};
   };
   try {
     const versionOf=bin=>{
@@ -688,7 +760,7 @@ one('  const vCodec = (mainVideo.codec_name || "").toLowerCase();', '''  const m
     sourceVideoSignature=hashJson({codeHash:STAGE_CODE_HASHES.precheck_video,node:toolVersions.node,ffprobe:toolVersions.ffprobe,scanMode:frameScanMode,video:mainVideo,mediaInfo:preflightInfoVideo});
     sourceAudioSignature=hashJson({codeHash:STAGE_CODE_HASHES.precheck_audio,node:toolVersions.node,ffprobe:toolVersions.ffprobe,ffmpeg:toolVersions.ffmpeg,audioStreams:(streams || []).filter(s=>s.codec_type==='audio').map(s=>({index:s.index,codec:s.codec_name,timeBase:s.time_base,channels:s.channels,tags:s.tags,disposition:s.disposition}))});
     sourceHdrSignature=hashJson({codeHash:STAGE_CODE_HASHES.precheck_video,node:toolVersions.node,ffprobe:toolVersions.ffprobe,ffmpeg:toolVersions.ffmpeg,doviTool:toolVersions.doviTool,video:mainVideo,mediaInfo:preflightInfoVideo});
-    const sourcePrecheckRef=await resolveSourcePrecheckRef();
+    sourcePrecheckRef=await resolveSourcePrecheckRef();
     if(sourcePrecheckRef){
       assertOriginalUnchanged();
       precheckResult=loadSourcePrecheck(sourcePrecheckRef,{videoSignature:sourceVideoSignature,audioSignature:sourceAudioSignature,hdrSignature:sourceHdrSignature});
@@ -1142,7 +1214,7 @@ one('  const isTargetRam = typeof targetDir === "string" && targetDir.startsWith
 one('Math.abs((d.first-s.first)-shift)>tolerance || Math.abs((d.last-s.last)-shift)>tolerance', 'Math.abs((d.first-s.first)-shift)>0.1 || Math.abs((d.last-s.last)-shift)>0.1')
 one('        "-look_ahead", "1",\n        "-look_ahead_depth", "40",\n','')
 one('  const isHdr = isHlg || isPq || isBt2020 || isDovi;', '  let isHdr = isHlg || isPq || isDovi;')
-one('  const needsProactiveHybrid = isH26410bit || isVC1 || isNon420Chroma;', '  const needsProactiveHybrid = hdrClass === "dovi5_hdr10" || !useQsvDecode(mainVideo) || isInterlacedFieldOrderTag(mainVideo);\n  const qsvHdrClampRetryEligible = isHdr && isQsvHdrMasteringClampRisk(hdrSource);\n  let softwareHdrFallback = quarantinedCandidate?.kind === "svt_av1_encode" || (!quarantinedCandidate && qsvHdrClampRetryEligible);\n  quality = softwareHdrFallback ? 28 : selectedQuality;\n  let qualityLabel = softwareHdrFallback ? "SVT-AV1 CRF" : "ICQ";')
+one('  const needsProactiveHybrid = isH26410bit || isVC1 || isNon420Chroma;', '  const needsProactiveHybrid = hdrClass === "dovi5_hdr10" || !useQsvDecode(mainVideo) || isInterlacedFieldOrderTag(mainVideo);\n  const qsvHdrClampRetryEligible = isHdr && isQsvHdrMasteringClampRisk(hdrSource);\n  const svtCpuRequeueActive = Boolean(svtRequireCpuState?.active && !quarantinedCandidate);\n  let softwareHdrFallback = quarantinedCandidate?.kind === "svt_av1_encode" || svtCpuRequeueActive || (!quarantinedCandidate && qsvHdrClampRetryEligible);\n  quality = softwareHdrFallback ? 28 : selectedQuality;\n  let qualityLabel = softwareHdrFallback ? "SVT-AV1 CRF" : "ICQ";')
 one('''  if (!isAlreadyAV1 && isHdr) {
     pipelineMode += isHlg ? " [HLG]" : " [HDR10]";
   }''', '''  if (!isAlreadyAV1 && isHdr) {
@@ -1240,7 +1312,7 @@ one('''      cmdArgs.push(
         "-b_strategy", "1",
         "-g", "120"
       );''', '''      if (useSoftwareFallback) {
-        const svtAv1Params = isHdr ? buildSvtAv1HdrParams(hdrSource, "lp=4") : "lp=4";
+        const svtAv1Params = isHdr ? buildSvtAv1HdrParams(hdrSource, `lp=${svtLp}`) : `lp=${svtLp}`;
         cmdArgs.push("-c:v", "libsvtav1", "-preset", "8", "-crf", "28", "-svtav1-params", svtAv1Params, "-dolbyvision", "0");
       } else {
         cmdArgs.push(
@@ -1275,7 +1347,8 @@ e=e[:a]+'''  log(`[Arc AV1] Processing ${inputPath} using ${qualityLabel} ${qual
   let isBloat = false;
   const attempt = await runSingleQuality(quality, sourceBytes, async (q) => {
     if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
-    let result = await runFfmpeg(needsProactiveHybrid, false, softwareHdrFallback);
+    const initialMonotonicVideoTs = Boolean(svtCpuRequeueActive && svtRequireCpuState?.reason === "non_monotonic_dts");
+    let result = await runFfmpeg(needsProactiveHybrid, false, softwareHdrFallback, false, initialMonotonicVideoTs);
     if (result.error) return {ok:false, ffmpeg:result};
     const reachedLimit = r => fs.existsSync(outputPath) && fs.statSync(outputPath).size >= sourceBytes && (r.signal === 'SIGXFSZ' || !!r.capacityError || /file too large/i.test(String(r.stderr || '')));
     if (reachedLimit(result)) { log(`[Size guard] ${qualityLabel} ${q} encode hit the source-size cap.`); return {ok:true,size:sourceBytes,ffmpeg:result}; }
@@ -1290,6 +1363,12 @@ e=e[:a]+'''  log(`[Arc AV1] Processing ${inputPath} using ${qualityLabel} ${qual
     }
     const qsvNonMonotonicDts = /\\[vost#[^\\]]*av1_qsv[^\\]]*\\][^\\n]*Non-monotonic DTS/i.test(String(result.stderr || "")) || (/av1_qsv/i.test(String(result.stderr || "")) && /Non-monotonic DTS/i.test(String(result.stderr || "")));
     if (result.status !== 0 && !softwareHdrFallback && qsvNonMonotonicDts) {
+      if (shouldRequeueSvtToCpu()) {
+        const err = new Error("Requeuing SVT-AV1 fallback (Non-monotonic DTS) to CPU worker slot");
+        err.code = "SVT_REQUIRE_CPU_REQUEUE";
+        err.svtReason = "non_monotonic_dts";
+        throw err;
+      }
       log(`[Arc AV1] QSV AV1 encode hit Non-monotonic DTS mux error; falling back to Software SVT-AV1 CRF 28 with monotonic video timestamps.`);
       softwareHdrFallback = true;
       quality = 28;
@@ -1554,6 +1633,9 @@ one('''  } catch (e) {
     return { outputFileObj: args.inputFileObj, outputNumber: 2, variables: args.variables };
   }
 };''', '''  } catch (e) {
+    if (e && e.code === 'SVT_REQUIRE_CPU_REQUEUE') {
+      return await handoffToCpuWorker(e.svtReason || 'reactive_green_y_clamp');
+    }
     log(`[Arc AV1] Job failed: ${e.message || e}`);
     return { outputFileObj: args.inputFileObj, outputNumber: 2, variables: args.variables };
   }
@@ -1605,7 +1687,8 @@ one('  const audioTimestampRepairs = new Map();', '''  const audioTimestampRepai
       args.variables.user.source_precheck_entry={root:entry.root,quarantineRoot:entry.quarantineRoot,sourceKey:entry.sourceKey,sourceHash:entry.sourceHash};
     }
     log(saved?'[Precheck cache] Saved full source video and retained-audio evidence.':'[Precheck cache] Evidence could not be cached; future retries will run source prechecks.');
-  };''')
+  };
+  persistPrechecksFn=persistPrechecks;''')
 one('  const precheckRetainedSourceAudio = async () => {', '''  const precheckRetainedSourceAudio = async () => {
     if(cachedAudioPrecheck && JSON.stringify(cachedAudioPrecheck.streams)===JSON.stringify(currentAudioPrecheckStreams)){
       for(const [index,timing] of cachedAudioPrecheck.repairs) audioTimestampRepairs.set(index,timing);
@@ -1615,16 +1698,20 @@ one('  const precheckRetainedSourceAudio = async () => {', '''  const precheckRe
     didRunAudioPrecheck=true;''')
 one('await precheckRetainedSourceAudio();', '''await precheckRetainedSourceAudio();
   if(quarantinedCandidate || retiredCandidatePrecheckRef)persistPrechecks(quarantinedCandidate || retiredCandidatePrecheckRef);
+  if(!quarantinedCandidate && qsvHdrClampRetryEligible && shouldRequeueSvtToCpu()){
+    return await handoffToCpuWorker('proactive_green_y_clamp');
+  }
   currentEncodeSignature = toolVersions ? hashJson({
     codeHash: STAGE_CODE_HASHES.encode,
     ffmpeg: toolVersions.ffmpeg,
     selectedQuality,
+    svtLp,
     hdrClass,
     stripOrphanDovi,
     stripOrphanStaticHdr,
     hdrMasterOverride,
     hdrLightOverride,
-    svtHdrParams: isHdr ? buildSvtAv1HdrParams(hdrSource, "lp=4") : null,
+    svtHdrParams: isHdr ? buildSvtAv1HdrParams(hdrSource, `lp=${svtLp}`) : null,
     av1MetaBsf: buildAv1MetadataBsfArg(isHdr ? { color_primaries: "bt2020", color_transfer: isHlg ? "arib-std-b67" : "smpte2084", color_space: "bt2020nc", color_range: hdrClass === "dovi5_hdr10" ? "tv" : hdrSource?.color_range } : hdrClass === "sdr" ? sdrSource : hdrClass === "untagged" ? { color_range: sdrSource?.color_range } : {}),
     color: {p: mainVideo.color_primaries, t: mainVideo.color_transfer, s: mainVideo.color_space, r: mainVideo.color_range},
     finalAudioIndices: finalAudioStreams.map(s => s.index),
@@ -1671,7 +1758,7 @@ one('await precheckRetainedSourceAudio();', '''await precheckRetainedSourceAudio
     hasCandidateFrames:Boolean(frameScan||isHdr||hdrClass==="untagged"||stripOrphanDovi||stripOrphanStaticHdr),
     hasAudioDecode:finalAudioStreams.length>0
   });
-  if (!quarantinedCandidate && !ensureGpuDeviceAccessible()) {
+  if (!quarantinedCandidate && !svtRequireCpuState && !ensureGpuDeviceAccessible()) {
     return { outputFileObj: args.inputFileObj, outputNumber: 2, variables: args.variables };
   }''')
 one('args.variables.user.quarantine_entry=storedCandidate;', 'args.variables.user.quarantine_entry=storedCandidate;')
@@ -1689,6 +1776,14 @@ flow['flowPlugins'].append({'name':'Discord: Already Processed (Info)','sourceRe
 flow['flowEdges'].append({'source':'arc_av1_monolithic','sourceHandle':'4','target':'already_completed','targetHandle':None,'id':'edge_already_completed'})
 flow['flowPlugins'].append({'name':'End handled notice','sourceRepo':'Community','pluginName':'customFunction','version':'1.0.0','inputsDB':{'code':'module.exports = async args => ({outputFileObj:args.inputFileObj,outputNumber:1,variables:args.variables});'},'fpEnabled':True,'id':'handled_end','position':{'x':1740,'y':850}})
 flow['flowEdges'].append({'source':'already_completed','sourceHandle':'1','target':'handled_end','targetHandle':None,'id':'edge_already_processed_end'})
+flow['flowPlugins'].append({'name':'Requeue to CPU Worker (SVT-AV1)','sourceRepo':'Community','pluginName':'tagsRequeue','version':'1.0.0','inputsDB':{'useBasicQueueTags':'true','basicQueueTags':'requireCPU','customQueueTags':''},'fpEnabled':True,'id':'requeue_cpu','position':{'x':1020,'y':120}})
+flow['flowPlugins'].append({'name':'Requeue to GPU Worker (Arc QSV)','sourceRepo':'Community','pluginName':'tagsRequeue','version':'1.0.0','inputsDB':{'useBasicQueueTags':'true','basicQueueTags':'requireGPU','customQueueTags':''},'fpEnabled':True,'id':'requeue_gpu','position':{'x':1020,'y':20}})
+flow['flowEdges'].extend([
+ {'source':'arc_av1_monolithic','sourceHandle':'5','target':'requeue_cpu','targetHandle':None,'id':'edge_engine_requeue_cpu'},
+ {'source':'requeue_cpu','sourceHandle':'1','target':'arc_av1_monolithic','targetHandle':None,'id':'edge_requeue_cpu_to_engine'},
+ {'source':'arc_av1_monolithic','sourceHandle':'6','target':'requeue_gpu','targetHandle':None,'id':'edge_engine_requeue_gpu'},
+ {'source':'requeue_gpu','sourceHandle':'1','target':'arc_av1_monolithic','targetHandle':None,'id':'edge_requeue_gpu_to_engine'},
+])
 
 # Keep Arr endpoints and credentials in the node environment; never bake them into a flow export.
 arr_config=(src/'arr_config.js').read_text().rstrip()

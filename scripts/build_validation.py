@@ -48,6 +48,12 @@ validation_replacement='''    let validationReport;
       source:qsvHdrClampRetryEligible && !softwareHdrFallback ? hdrSource : null,
       validateQsvCandidate:validateCandidate,
       encodeSvtFallback:async()=>{
+        if(shouldRequeueSvtToCpu()){
+          const err=new Error("Requeuing SVT-AV1 green-y clamp retry to CPU worker slot");
+          err.code="SVT_REQUIRE_CPU_REQUEUE";
+          err.svtReason="reactive_green_y_clamp";
+          throw err;
+        }
         if(fs.existsSync(outputPath))fs.unlinkSync(outputPath);
         softwareHdrFallback=true;quality=28;qualityLabel="SVT-AV1 CRF";
         pipelineMode="Software SVT-AV1 HDR encode (QSV green-y clamp fallback)";
@@ -77,6 +83,6 @@ one('''    assertOriginalUnchanged();
     for(const recovery of validationReport.recoveries)log(`[Validation recovery] ${recovery.code}: ${recovery.outcome}. Diagnostic: ${recovery.diagnostic}`);''')
 one('''    const reason=alreadyClassified?detail:originalGuard?`[Original guard] ${detail}`:`[Safety check failed] ${detail}`;''', '''    const validation=err?.validation;
     const reason=alreadyClassified?detail:originalGuard?`[Original guard] ${detail}`:validation?`[Validation ${validation.outcome}] ${detail}`:`[Safety check failed] ${detail}`;''')
-one('  delete args.variables.user.failure_reason;', '  delete args.variables.user.failure_reason;\n  delete args.variables.user.validation_report;')
+one('\n  delete args.variables.user.failure_reason;\n', '\n  delete args.variables.user.failure_reason;\n  delete args.variables.user.validation_report;\n')
 # Existing failure capture preserves the structured result prefix in job/Arr logs.
 e=e.replace('safety check failed|source media corruption|iso guard', 'validation inconclusive|validation rejected|safety check failed|source media corruption|iso guard')

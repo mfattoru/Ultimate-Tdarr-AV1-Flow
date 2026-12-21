@@ -1534,3 +1534,104 @@ test('V16.26 real FFmpeg delayed-audio encode preserves video and audio start ti
  assert.ok(aPts[0]>=0.18&&aPts[0]<=0.22,`delayed audio must stay near +0.200s: ${aPts[0]}`);
  for(let i=1;i<vPts.length;i++)assert.ok(vPts[i]>vPts[i-1],`video PTS must stay strictly increasing at frame ${i}: ${vPts[i-1]} -> ${vPts[i]}`);
 });
+
+test('V16.27 CPU worker slot bounces normal non-SVT job to GPU worker slot via output 6',async()=>{
+ const x=load();
+ const a=argsFor(source,x.logs);
+ a.workerType='transcodecpu';
+ const r=await run(x,a);
+ assert.equal(r.outputNumber,6,a.variables.user.failure_reason||x.logs.slice(-8).join('\n'));
+ assert.equal(x.commands.length,0,'CPU bounce must happen before encoding or reserving cache');
+ assert.equal(a.variables.user.cache_reservation,undefined,'CPU bounce must not leave a cache reservation');
+});
+
+test('V16.27 GPU worker slot hands off proactive green-y clamp SVT-AV1 job to CPU slot via output 5 and persists prechecks',async()=>{
+ const libDir=path.join(dir,'v1627-lib');fs.mkdirSync(libDir,{recursive:true});
+ const clampInput=path.join(libDir,'v1627-clamp-source.mkv'),clampOutput=path.join(dir,'v1627-clamp-candidate.mkv');
+ child.execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','testsrc2=size=640x360:rate=24:duration=2','-f','lavfi','-i','sine=frequency=440:duration=2','-map','0:v:0','-map','1:a:0','-c:v','libx265','-preset','ultrafast','-crf','10','-x265-params','log-level=error:pools=1:master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,1):max-cll=992,518','-pix_fmt','yuv420p10le','-color_primaries','bt2020','-color_trc','smpte2084','-colorspace','bt2020nc','-color_range','tv','-c:a','aac','-y',clampInput],{stdio:'ignore'});
+ child.execFileSync('ffmpeg',['-v','error','-i',clampInput,'-map','0','-c:v','libsvtav1','-preset','12','-crf','40','-svtav1-params','lp=1:log-level=0:mastering-display=G(0.17,0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.329)L(1000,0.0001):content-light=992,518','-c:a','copy','-color_primaries','bt2020','-color_trc','smpte2084','-colorspace','bt2020nc','-color_range','tv','-metadata:g','encoded_by=ArcAV1_SVTAV1_HDRFallback_V15','-y',clampOutput],{stdio:'ignore'});
+ const sideData=[{side_data_type:'Mastering display metadata',red_x:'177/250',red_y:'73/250',green_x:'17/100',green_y:'797/1000',blue_x:'131/1000',blue_y:'23/500',white_point_x:'3127/10000',white_point_y:'329/1000',min_luminance:'1/10000',max_luminance:'1000/1'},{side_data_type:'Content light level metadata',max_content:992,max_average:518}];
+ const x1=load({hdr:true,inputPath:clampInput,smallerOutput:clampOutput,candidateSideData:sideData});
+ const a=argsFor(clampInput,x1.logs);
+ a.librarySettings.folder=libDir;
+ a.workerType='transcodegpu';
+ const r1=await run(x1,a);
+ assert.equal(r1.outputNumber,5,a.variables.user.failure_reason||x1.logs.slice(-8).join('\n'));
+ assert.equal(x1.commands.some(c=>c.args.includes('libsvtav1')),false,'GPU worker must not run libsvtav1');
+ assert.equal(a.variables.user.svt_require_cpu?.active,true);
+ assert.equal(a.variables.user.svt_require_cpu?.reason,'proactive_green_y_clamp');
+ assert.equal(a.variables.user.cache_reservation,undefined,'handoff must release cache reservation');
+ assert.equal(a.variables.user.safety_temp_dir,undefined,'handoff must clear safety_temp_dir');
+ assert.ok(a.variables.user.source_precheck_entry,'handoff must save source precheck entry for CPU slot reuse');
+
+ // Re-enter on CPU worker slot: reuses prechecks, uses default lp=6, finishes cleanly, clears svt_require_cpu.
+ const x2=load({hdr:true,inputPath:clampInput,smallerOutput:clampOutput,candidateSideData:sideData});
+ const a2={...argsFor(clampInput,x2.logs),librarySettings:{folder:libDir},workerType:'transcodecpu',variables:{...a.variables,user:{...a.variables.user}}};
+ const prevLp=process.env.TDARR_SVT_LP;
+ delete process.env.TDARR_SVT_LP;
+ let r2;
+ try { r2=await run(x2,a2); }
+ finally { if(prevLp===undefined) delete process.env.TDARR_SVT_LP; else process.env.TDARR_SVT_LP=prevLp; }
+ assert.equal(r2.outputNumber,1,a2.variables.user.failure_reason||x2.logs.slice(-8).join('\n'));
+ assert.equal(x2.commands.some(c=>c.args.includes('av1_qsv')),false,'CPU worker must skip QSV');
+ const svtCmd=x2.commands.find(c=>c.args.includes('libsvtav1'));
+ assert.ok(svtCmd,'CPU worker must run libsvtav1');
+ const pIdx=svtCmd.args.indexOf('-svtav1-params');
+ assert.ok(pIdx>=0&&String(svtCmd.args[pIdx+1]).startsWith('lp=6:'),`default TDARR_SVT_LP must be 6; got: ${svtCmd.args[pIdx+1]}`);
+ assert.equal(a2.variables.user.svt_require_cpu,undefined,'svt_require_cpu must clear on completion');
+ assert.ok(x2.logs.some(line=>line.includes('[Source precheck] Reused')),'CPU worker must reuse cached source precheck');
+});
+
+test('V16.27 GPU worker slot hands off reactive QSV Non-monotonic DTS fallback to CPU slot, which runs libsvtav1 with monotonic setts and custom TDARR_SVT_LP',async()=>{
+ const svtOut=path.join(dir,'v1627-svt-dts.mkv');
+ child.execFileSync('ffmpeg',['-v','error','-i',candidate,'-c','copy','-metadata:g','encoded_by=ArcAV1_SVTAV1_HDRFallback_V15','-y',svtOut],{stdio:'ignore'});
+ const x1=load({matchedDecodeTieFallback:true,smallerOutput:svtOut});
+ const a1=argsFor(source,x1.logs);
+ a1.workerType='transcodegpu';
+ const r1=await run(x1,a1);
+ assert.equal(r1.outputNumber,5,a1.variables.user.failure_reason||x1.logs.slice(-8).join('\n'));
+ assert.equal(x1.commands.some(c=>c.args.includes('libsvtav1')),false,'GPU worker must not run libsvtav1 on DTS fallback');
+ assert.equal(a1.variables.user.svt_require_cpu?.reason,'non_monotonic_dts');
+ assert.equal(a1.variables.user.cache_reservation,undefined,'handoff must release cache reservation');
+
+ const x2=load({matchedDecodeTieFallback:true,smallerOutput:svtOut});
+ const a2={...argsFor(source,x2.logs),workerType:'transcodecpu',variables:{...a1.variables,user:{...a1.variables.user}}};
+ const prevLp=process.env.TDARR_SVT_LP;
+ process.env.TDARR_SVT_LP='8';
+ let r2;
+ try { r2=await run(x2,a2); }
+ finally { if(prevLp===undefined) delete process.env.TDARR_SVT_LP; else process.env.TDARR_SVT_LP=prevLp; }
+ assert.equal(r2.outputNumber,1,a2.variables.user.failure_reason||x2.logs.slice(-8).join('\n'));
+ assert.equal(x2.commands.some(c=>c.args.includes('av1_qsv')),false,'CPU worker must skip retrying QSV');
+ const svtCmd=x2.commands.find(c=>c.args.includes('libsvtav1'));
+ assert.ok(svtCmd,'CPU worker must run libsvtav1');
+ assert.equal(svtCmd.args[svtCmd.args.indexOf('-svtav1-params')+1],'lp=8','custom TDARR_SVT_LP=8 must apply');
+ assert.ok(svtCmd.args.join(' ').includes('setts=dts=if(eq(DTS\\,NOPTS)\\,NOPTS\\,if(gt(N\\,0)\\,max(DTS\\,PREV_OUTDTS+1)\\,DTS))'),'CPU worker must keep monotonicVideoTs=true for non_monotonic_dts handoff');
+});
+
+test('V16.27 loop guard runs SVT-AV1 inline with warning when requireCPU job lands back on GPU worker slot',async()=>{
+ const clampInput=path.join(dir,'v1627-loop-clamp.mkv'),clampOutput=path.join(dir,'v1627-loop-cand.mkv');
+ child.execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','testsrc2=size=640x360:rate=24:duration=2','-f','lavfi','-i','sine=frequency=440:duration=2','-map','0:v:0','-map','1:a:0','-c:v','libx265','-preset','ultrafast','-crf','10','-x265-params','log-level=error:pools=1:master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,1):max-cll=992,518','-pix_fmt','yuv420p10le','-color_primaries','bt2020','-color_trc','smpte2084','-colorspace','bt2020nc','-color_range','tv','-c:a','aac','-y',clampInput],{stdio:'ignore'});
+ child.execFileSync('ffmpeg',['-v','error','-i',clampInput,'-map','0','-c:v','libsvtav1','-preset','12','-crf','40','-svtav1-params','lp=1:log-level=0:mastering-display=G(0.17,0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.329)L(1000,0.0001):content-light=992,518','-c:a','copy','-color_primaries','bt2020','-color_trc','smpte2084','-colorspace','bt2020nc','-color_range','tv','-metadata:g','encoded_by=ArcAV1_SVTAV1_HDRFallback_V15','-y',clampOutput],{stdio:'ignore'});
+ const sideData=[{side_data_type:'Mastering display metadata',red_x:'177/250',red_y:'73/250',green_x:'17/100',green_y:'797/1000',blue_x:'131/1000',blue_y:'23/500',white_point_x:'3127/10000',white_point_y:'329/1000',min_luminance:'1/10000',max_luminance:'1000/1'},{side_data_type:'Content light level metadata',max_content:992,max_average:518}];
+ const x=load({hdr:true,inputPath:clampInput,smallerOutput:clampOutput,candidateSideData:sideData});
+ const a=argsFor(clampInput,x.logs);
+ a.workerType='transcodegpu';
+ a.variables.user.svt_require_cpu={active:true,reason:'proactive_green_y_clamp',sourcePath:clampInput};
+ const r=await run(x,a);
+ assert.equal(r.outputNumber,1,a.variables.user.failure_reason||x.logs.slice(-8).join('\n'));
+ assert.ok(x.logs.some(line=>line.includes('Allow GPU workers to do CPU tasks')),'must warn about node setting on loop guard');
+ assert.ok(x.commands.some(c=>c.args.includes('libsvtav1')),'must fall back to inline libsvtav1 instead of looping');
+});
+
+test('V16.27 invalid TDARR_SVT_LP fails fast at video guard',async()=>{
+ const x=load();
+ const a=argsFor(source,x.logs);
+ const prevLp=process.env.TDARR_SVT_LP;
+ process.env.TDARR_SVT_LP='0';
+ let r;
+ try { r=await run(x,a); }
+ finally { if(prevLp===undefined) delete process.env.TDARR_SVT_LP; else process.env.TDARR_SVT_LP=prevLp; }
+ assert.equal(r.outputNumber,2);
+ assert.match(String(a.variables.user.failure_reason||''),/TDARR_SVT_LP/);
+});

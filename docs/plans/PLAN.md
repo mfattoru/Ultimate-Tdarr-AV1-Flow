@@ -1335,8 +1335,9 @@ Production (`ArcAV1_SinglePass_UnattendedV15`, last deployed `2026-12-16T04:58:1
 Allow a single Tdarr node configured as `Transcode: CPU: 1, GPU: 2` (with *"Allow GPU workers to do CPU tasks"* = **OFF**) to run at most **2 concurrent Arc QSV jobs** on GPU worker slots and at most **1 concurrent `libsvtav1` CPU encode** on the CPU worker slot, freeing the GPU slot immediately when a file needs SVT-AV1 instead of blocking a GPU slot or letting 3 SVT-AV1 encodes peg the CPU simultaneously.
 
 ## Change Categorization
-- **Feature Addition (Backward-Compatible behind `TDARR_SVT_REQUIRE_CPU`? — TBD by user):**
-  - Default proposed: **opt-in via env var `TDARR_SVT_REQUIRE_CPU=1`** (or always-on in-place if user confirms). When `TDARR_SVT_REQUIRE_CPU` is disabled or `args.workerType` is absent (unit tests / older Tdarr), existing inline SVT-AV1 behavior is unchanged.
+- **Feature Addition (In-Place, User-Confirmed):**
+  - Always-on whenever `args.workerType` is `'transcodecpu'` or `'transcodegpu'`. When `args.workerType` is absent (unit tests / older Tdarr), existing inline SVT-AV1 behavior is unchanged.
+  - Exposes `TDARR_SVT_LP` (integer `1–16`, default `6` tuned for the 16-logical-CPU Unraid host running `CPU: 1, GPU: 2`). Replaces hardcoded `lp=4` in both HDR and SDR `libsvtav1` calls and includes `svtLp` in `currentEncodeSignature`.
   - Changes flow graph topology by adding two `Community/tagsRequeue` v1.0.0 nodes wired to new `arc_av1_monolithic` output handles (`5` = GPU→CPU, `6` = CPU→GPU).
 
 ## Queue / Concurrency Behavior (No Failure on Contention)
@@ -1369,7 +1370,7 @@ input_load_file -> timer_flow_start -> arc_av1_monolithic
 1. **CPU slot picking up a normal job** (`workerType === 'transcodecpu'` and no matching `svt_require_cpu`):
    - Before probing/encoding/reserving cache, return `outputNumber: 6` → `requeue_gpu` (`requireGPU`).
 2. **Proactive green-y clamp avoidance** (`scripts/build.py:1145`, `qsvHdrClampRetryEligible`):
-   - On `transcodegpu`, after source prechecks complete (and before encoding), call `handoffToCpuWorker('proactive_green_y_clamp')` → `outputNumber: 5`.
+   - On `transcodegpu`, right after `await precheckRetainedSourceAudio();` and before `reserveCapacity`, call `handoffToCpuWorker('proactive_green_y_clamp')` → `outputNumber: 5`.
    - On `transcodecpu` with `svt_require_cpu`, skip QSV and run `libsvtav1` CRF 28 directly (reusing cached source prechecks).
 3. **Reactive QSV `Non-monotonic DTS` fallback** (`scripts/build.py:1292`):
    - On `transcodegpu`, instead of spawning `libsvtav1` inline, call `handoffToCpuWorker('non_monotonic_dts')` → `outputNumber: 5`.
@@ -1382,19 +1383,20 @@ input_load_file -> timer_flow_start -> arc_av1_monolithic
 
 ## Exact Handoff Cleanup (`handoffToCpuWorker`)
 Must run cleanly inside `arc_av1_monolithic` before returning `outputNumber: 5`:
-1. Persist source prechecks if `sourcePrecheckRef` is available (`persistPrechecks(sourcePrecheckRef, true)`) so the CPU worker skips re-scanning source video/audio/HDR.
-2. Call `cleanupChapters()`.
-3. Delete partial candidate `outputPath` and remove `safety_temp_dir` (same safety guard as `cleanup_failure`: only when basename matches `/^tdarr-av1-[a-zA-Z0-9_-]+$/`).
-4. Call `await releaseCapacity(args.variables.user.cache_reservation)` and delete `cache_reservation`, `safety_temp_dir`, `safety_temp_output`.
-5. Delete `args.variables.user.failure_reason` and `args.variables.user.validation_report` so no stale failure state leaks.
-6. Set `args.variables.user.svt_require_cpu = { active: true, reason, sourcePath: originalPath }`.
-7. Log clear handoff message (`[Worker routing] Requeuing SVT-AV1 (${reason}) to CPU worker slot.`) and return `{ outputFileObj: args.inputFileObj, outputNumber: 5, variables: args.variables }`.
-8. `finally` block closes `originalGuardFd` automatically.
+1. Persist source prechecks (`sourcePrecheckRef || await resolveSourcePrecheckRef({ allowCreate: true })` → `persistPrechecks(ref, true)`) so the CPU worker skips re-scanning source video/audio/HDR. Note `resolveSourcePrecheckRef({ allowCreate: true })` checks `qDir` is outside `quarantineLibraryRoots` before creating it.
+2. Delete `safety_temp_output` and remove `safety_temp_dir` (same safety guard as `cleanup_failure`: only when basename matches `/^tdarr-av1-[a-zA-Z0-9_-]+$/`, which also cleans `clampedMetaPath` and normalized ASS files).
+3. Call `await releaseCapacity(args.variables.user.cache_reservation)` and delete `cache_reservation`, `safety_temp_dir`, `safety_temp_output`.
+4. Delete `args.variables.user.failure_reason` and `args.variables.user.validation_report` so no stale failure state leaks.
+5. Set `args.variables.user.svt_require_cpu = { active: true, reason, sourcePath: originalPath }`.
+6. Log clear handoff message (`[Worker routing] Requeuing SVT-AV1 (${reason}) to CPU worker slot.`) and return `{ outputFileObj: args.inputFileObj, outputNumber: 5, variables: args.variables }`.
+7. `finally` block closes `originalGuardFd` automatically.
+8. Loop guard: if `svtRequireCpuState?.active && currentWorkerType === 'transcodegpu'`, log a warning pointing to *"Allow GPU workers to do CPU tasks"* = OFF and run SVT-AV1 inline instead of looping.
 
 ## Files Affected
 - [`scripts/build.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build.py):
-  - Hoist `let sourcePrecheckRef = null;` outside the precheck `try` block (`line 691`) so `handoffToCpuWorker` can reuse it.
-  - Add `svtRequireCpuEnabled` helper (checks `TDARR_SVT_REQUIRE_CPU` if gated + requires `args.workerType === 'transcodecpu' || args.workerType === 'transcodegpu'`).
+  - Hoist `let sourcePrecheckRef = null;` outside the precheck `try` block (`line 675`) and add `{ allowCreate = false }` option to `resolveSourcePrecheckRef`.
+  - Add `getSvtLpCount()` (default `6`, integer `1–16`) and wire `lp=${svtLp}` into HDR `buildSvtAv1HdrParams`, SDR `svtAv1Params`, and `currentEncodeSignature` (`svtLp` + `svtHdrParams`).
+  - Add `shouldRequeueSvtToCpu()` helper (always-on when `args.workerType === 'transcodegpu'` and `!svtRequireCpuState?.active`; logs warning and runs inline if `svtRequireCpuState?.active` lands back on GPU).
   - Add CPU→GPU early bounce (`outputNumber: 6`) before heavy work when `workerType === 'transcodecpu'` and no matching `svt_require_cpu`.
   - Add `handoffToCpuWorker(reason)` helper and wire proactive (#2), reactive DTS (#3), and caught `SVT_REQUIRE_CPU_REQUEUE` (#4) handoffs.
   - Skip QSV attempt and jump directly to `libsvtav1` (setting `monotonicVideoTs = true` when `reason === 'non_monotonic_dts'`) when `svtRequireCpuState?.active` is true on `transcodecpu`.
@@ -1418,7 +1420,7 @@ Must run cleanly inside `arc_av1_monolithic` before returning `outputNumber: 5`:
     - GPU slot + reactive `Non-monotonic DTS` → `outputNumber: 5`, `reason === 'non_monotonic_dts'`.
     - GPU slot + reactive green-y clamp validation retry → `outputNumber: 5`, `reason === 'reactive_green_y_clamp'`.
 - [`README.md`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/README.md):
-  - Document `Transcode: CPU: 1, GPU: 2` node config, *"Allow GPU workers to do CPU tasks"* = OFF, Staged File Limit note, and `TDARR_SVT_REQUIRE_CPU` (if gated).
+  - Document `Transcode: CPU: 1, GPU: 2` node config, *"Allow GPU workers to do CPU tasks"* = OFF, Staged File Limit note, and `TDARR_SVT_LP` (default `6`, range `1–16`).
 - [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json):
   - Regenerate deterministically via `make check`.
 

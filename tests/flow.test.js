@@ -329,7 +329,7 @@ test('V16.20 engine filters attached-image diagnostics in subtitle scan and allo
 
 test('V16.21 engine wires SVT-AV1 HDR params, av1_metadata BSF, HDR Vivid route, and seek-heal DTS recovery',()=>{
  const runFfmpegBlock=engine.slice(engine.indexOf('const runFfmpeg ='),engine.indexOf('const cleanupChapters ='));
- assert.ok(runFfmpegBlock.includes('buildSvtAv1HdrParams(hdrSource, "lp=4")'),'SVT-AV1 fallback must serialize HDR mastering/CLL metadata');
+ assert.ok(runFfmpegBlock.includes('buildSvtAv1HdrParams(hdrSource, `lp=${svtLp}`)'),'SVT-AV1 fallback must serialize HDR mastering/CLL metadata with configurable lp');
  assert.ok(runFfmpegBlock.includes('buildAv1MetadataBsfArg('),'non-copy AV1 encodes must apply av1_metadata BSF when color tags are known');
  assert.ok(engine.includes('hdrClass === "hdrvivid_hdr10"'),'engine must handle hdrvivid_hdr10 route');
  assert.ok(engine.includes('removeHdrVivid:'),'engine must pass removeHdrVivid to buildVideoEncodeFilterChain');
@@ -387,6 +387,29 @@ test('V16.24 engine synthesizes HDR10 metadata from Dolby RPU Level 6/9 when DV 
  assert.ok(engine.includes('runFfmpeg(false, false, true, false, true)'),'Non-monotonic DTS fallback must invoke libsvtav1 with monotonicVideoTs=true');
  assert.ok(engine.includes('has no base-layer mastering display metadata; synthesized HDR10 metadata from RPU Level 6'),'DV 8.1/7 preflight must synthesize HDR10 metadata from RPU Level 6/9 when base mastering is missing');
  assert.ok(engine.includes('hdrMasterOverride=preflightHdrMasterOverride;'),'post-scan DV reuse must propagate preflightHdrMasterOverride');
+});
+
+test('V16.27 flow wires tagsRequeue nodes for CPU/GPU worker routing and configurable TDARR_SVT_LP',()=>{
+ const requeueCpu=flow.flowPlugins.find(p=>p.id==='requeue_cpu');
+ const requeueGpu=flow.flowPlugins.find(p=>p.id==='requeue_gpu');
+ assert.ok(requeueCpu,'requeue_cpu node must exist');
+ assert.ok(requeueGpu,'requeue_gpu node must exist');
+ assert.equal(requeueCpu.pluginName,'tagsRequeue');
+ assert.equal(requeueGpu.pluginName,'tagsRequeue');
+ assert.equal(requeueCpu.inputsDB.useBasicQueueTags,'true');
+ assert.equal(requeueCpu.inputsDB.basicQueueTags,'requireCPU');
+ assert.equal(requeueGpu.inputsDB.useBasicQueueTags,'true');
+ assert.equal(requeueGpu.inputsDB.basicQueueTags,'requireGPU');
+ assert.ok(flow.flowEdges.some(e=>e.source==='arc_av1_monolithic'&&e.sourceHandle==='5'&&e.target==='requeue_cpu'));
+ assert.ok(flow.flowEdges.some(e=>e.source==='requeue_cpu'&&e.target==='arc_av1_monolithic'));
+ assert.ok(flow.flowEdges.some(e=>e.source==='arc_av1_monolithic'&&e.sourceHandle==='6'&&e.target==='requeue_gpu'));
+ assert.ok(flow.flowEdges.some(e=>e.source==='requeue_gpu'&&e.target==='arc_av1_monolithic'));
+ assert.ok(engine.includes('const getSvtLpCount = () =>'),'engine must define getSvtLpCount()');
+ assert.ok(engine.includes('process.env.TDARR_SVT_LP'),'getSvtLpCount must read TDARR_SVT_LP');
+ assert.ok(engine.includes('svtLp,'),'currentEncodeSignature must include svtLp');
+ assert.ok(engine.includes('SVT_REQUIRE_CPU_REQUEUE'),'reactive SVT-AV1 fallback must throw SVT_REQUIRE_CPU_REQUEUE sentinel');
+ assert.ok(engine.includes('handoffToCpuWorker'),'engine must define handoffToCpuWorker helper');
+ assert.ok(engine.includes('Allow GPU workers to do CPU tasks'),'loop guard must warn about Allow GPU workers to do CPU tasks setting');
 });
 
 test('V16.26 engine uses -avoid_negative_ts make_non_negative instead of make_zero to prevent delayed-audio timestamp shifts',()=>{
