@@ -414,3 +414,47 @@ test('V16.26 engine uses -avoid_negative_ts make_non_negative instead of make_ze
  assert.match(runFfmpegBlock,/"-avoid_negative_ts",\s*"make_non_negative"/,'runFfmpeg must use -avoid_negative_ts make_non_negative');
  assert.equal(runFfmpegBlock.includes('"make_zero"'),false,'runFfmpeg must not use -avoid_negative_ts make_zero');
 });
+
+test('failure_reason wrapper ignores non-error cache reservation logs and captures true capacity failures',async()=>{
+ const wrapperStart=engine.indexOf('const runV6ArcJob = module.exports;');
+ assert.ok(wrapperStart>=0,'wrapper block must exist in engine');
+ const wrapperCode=engine.slice(wrapperStart).replace('const runV6ArcJob = module.exports;','const runV6ArcJob = globalThis.__stubRun;');
+ const runWithLogs=async(lines)=>{
+  const mod={exports:async()=>({outputNumber:2})};
+  const fn=new Function('module','heartbeatCapacityReservation',wrapperCode);
+  globalThis.__stubRun=async(a)=>{
+   for (const line of lines) a.jobLog(line);
+   return {outputNumber:2,variables:a.variables};
+  };
+  try {
+   fn(mod,async()=>{});
+   const args={variables:{user:{}},jobLog:()=>{}};
+   await mod.exports(args);
+   return args.variables.user.failure_reason;
+  } finally {
+   delete globalThis.__stubRun;
+  }
+ };
+ const infoReason=await runWithLogs([
+  '[Cache reservation] Skipping /dev/shm (TDARR_PREFER_RAM_CACHE disabled); using disk cache paths only.',
+  '[Cache reservation] Insufficient available capacity on /dev/shm; trying the next candidate.',
+  '[Cache reservation] Reserved 1884715521 bytes on /temp (disk); other jobs may run when capacity permits.',
+  '[Cache reservation] Expanded scratch capacity for 2000000000-byte quarantined candidate.',
+  '[Cache reservation] Lease heartbeat failed: ENOENT',
+  '[Cache reservation] Release failed; inspect the reservation ledger: ENOENT',
+ ]);
+ assert.equal(infoReason,'Arc AV1 processing failed; inspect the Tdarr job log.');
+
+ const exhaustedReason=await runWithLogs([
+  '[Cache reservation] Reserved 1884715521 bytes on /temp (disk); other jobs may run when capacity permits.',
+  'No cache directory has enough unreserved space for this job',
+ ]);
+ assert.equal(exhaustedReason,'No cache directory has enough unreserved space for this job');
+
+ const exceededReason=await runWithLogs([
+  '[Cache reservation] Reserved 1884715521 bytes on /temp (disk); other jobs may run when capacity permits.',
+  '[Cache reservation] Seek-healing remux exceeded its granted output capacity (2000 bytes vs 1000); original retained.',
+ ]);
+ assert.ok(exceededReason.includes('[Cache reservation] Seek-healing remux exceeded its granted output capacity (2000 bytes vs 1000); original retained.'));
+ assert.doesNotMatch(exceededReason,/Reserved 1884715521 bytes/);
+});

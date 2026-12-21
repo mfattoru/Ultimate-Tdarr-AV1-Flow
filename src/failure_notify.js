@@ -154,7 +154,7 @@ const humanizeFailure = (reason,validationReport,quarantineEntry) => {
       details
     };
   }
-  if (/\[cache reservation\]|insufficient available (?:system ram|capacity)|file-size limit/i.test(text)) {
+  if (/(?:insufficient available (?:system ram|capacity)(?!.*trying the next candidate)|no cache directory has enough unreserved space|exceeded its granted output capacity|file-size limit)/i.test(text)) {
     return {
       category: 'scratch_capacity', severity: 'warning',
       summary: 'The cache could not reserve enough safe space to finish this file.',

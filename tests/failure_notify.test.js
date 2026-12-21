@@ -181,8 +181,47 @@ test('cache exhaustion explains that the original was kept and how to retry',asy
  await h.run(h.args);const embed=h.requests[0].body.embeds[0];
  assert.match(embed.description,/could not reserve enough safe space/i);
  assert.match(embed.description,/original was kept/i);
- assert.match(embed.description,/free space.*cache/i);
- assert.match(embed.description,/Insufficient available capacity/);
+  assert.match(embed.description,/free space.*cache/i);
+  assert.match(embed.description,/Insufficient available capacity/);
+});
+
+test('non-error cache reservation info lines are not misclassified as scratch capacity failures',async()=>{
+  const nonErrors=[
+    '[Cache reservation] Reserved 1884715521 bytes on /temp (disk); other jobs may run when capacity permits.',
+    '[Cache reservation] Skipping /dev/shm (TDARR_PREFER_RAM_CACHE disabled); using disk cache paths only.',
+    '[Cache reservation] Skipping unbounded ramfs candidate /ram.',
+    '[Cache reservation] Cannot determine filesystem type for /tmp; skipping.',
+    '[Cache reservation] Cannot inspect /tmp; trying the next cache.',
+    '[Cache reservation] Insufficient available capacity on /dev/shm; trying the next candidate.',
+    '[Cache reservation] Expanded scratch capacity for 2000000000-byte quarantined candidate.',
+    '[Cache reservation] Expanded seek-healing remux capacity to 2000000000 bytes on /temp.',
+    '[Cache reservation] Lease heartbeat failed: ENOENT',
+    '[Cache reservation] Release failed; inspect the reservation ledger: ENOENT',
+    '[Cache reservation] Release failed during CPU handoff: ENOENT',
+  ];
+  for (const reason of nonErrors) {
+    const h=harness();h.args.variables.user.failure_reason=reason;
+    await h.run(h.args);
+    const embed=h.requests[0].body.embeds[0];
+    assert.doesNotMatch(embed.description,/could not reserve enough safe space/i,`misclassified: ${reason}`);
+    assert.doesNotMatch(embed.footer.text,/scratch capacity/i,`misclassified footer: ${reason}`);
+  }
+});
+
+test('true cache capacity errors still classify as scratch capacity failures',async()=>{
+  const trueErrors=[
+    'No cache directory has enough unreserved space for this job',
+    '[Cache reservation] Seek-healing remux exceeded its granted output capacity (2000 bytes vs 1000); original retained.',
+    'Insufficient available system RAM for reservation',
+    'Output exceeded file-size limit',
+  ];
+  for (const reason of trueErrors) {
+    const h=harness();h.args.variables.user.failure_reason=reason;
+    await h.run(h.args);
+    const embed=h.requests[0].body.embeds[0];
+    assert.match(embed.description,/could not reserve enough safe space/i,`missed: ${reason}`);
+    assert.match(embed.footer.text,/scratch capacity/i,`missed footer: ${reason}`);
+  }
 });
 
 test('oversized ASS/SSA conversion failures point to styled subtitle preservation',async()=>{
