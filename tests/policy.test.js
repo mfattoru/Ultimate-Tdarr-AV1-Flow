@@ -910,7 +910,7 @@ test('validates QSV first and encodes and validates SVT only after the exact cla
 });
 
 test('generated flow runs the QSV candidate before wiring the exact HDR clamp retry',()=>{
- const qsvAttempt=engine.indexOf('await runFfmpeg(needsProactiveHybrid, false, softwareHdrFallback)');
+ const qsvAttempt=engine.indexOf('await runFfmpeg(needsProactiveHybrid, false, softwareHdrFallback, false, initialMonotonicVideoTs)');
  const retry=engine.indexOf('validateQsvWithSvtHdrClampFallback({');
  const sourceGate=engine.indexOf('source:qsvHdrClampRetryEligible && !softwareHdrFallback ? hdrSource : null');
  const svtEncode=engine.indexOf('await runFfmpeg(needsProactiveHybrid,false,true)',retry);

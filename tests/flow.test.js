@@ -62,7 +62,7 @@ test('V15 engine performs full source and output scans without sampling branches
 
 test('known Intel QSV HDR mastering clamp routes proactively to SVT-AV1 while retaining strict reactive fallback',()=>{
  assert.ok(engine.includes('const qsvHdrClampRetryEligible = isHdr && isQsvHdrMasteringClampRisk(hdrSource)'), 'the known source mastering range must be detected from source metadata');
- assert.ok(engine.includes('let softwareHdrFallback = quarantinedCandidate?.kind === "svt_av1_encode" || (!quarantinedCandidate && qsvHdrClampRetryEligible)'), 'clamp-risk sources should route proactively to SVT-AV1');
+ assert.ok(engine.includes('let softwareHdrFallback = quarantinedCandidate?.kind === "svt_av1_encode" || svtCpuRequeueActive || (!quarantinedCandidate && qsvHdrClampRetryEligible)'), 'clamp-risk sources should route proactively to SVT-AV1');
  assert.ok(engine.includes('validateQsvWithSvtHdrClampFallback({'), 'the candidate validation wrapper must remain in place');
  assert.ok(engine.includes('source:qsvHdrClampRetryEligible && !softwareHdrFallback ? hdrSource : null'), 'reactive retry stays armed as defense-in-depth when QSV ran');
  assert.ok(engine.includes('identified Intel QSV AV1 green-y clamp'), 'the reactive retry must require the exact validator diagnosis');
