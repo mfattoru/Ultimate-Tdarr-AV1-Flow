@@ -763,6 +763,18 @@ test('validation covers remaining edge branches (diagnostics, stageLogger, decod
 
   // verifyTimestampIsolatedVideo invalid expectedFrames & throwing onProgress
   await assert.rejects(verifyTimestampIsolatedVideo({ ffmpeg: 'ffmpeg', input: 'a.mkv', index: 0, threads: 1, expectedFrames: 0, runProcess: async () => '' }), /Expected decoded frame count/);
+  await assert.rejects(verifyTimestampIsolatedVideo({
+    ffmpeg: 'ffmpeg',
+    input: 'a.mkv',
+    index: 0,
+    threads: 1,
+    expectedFrames: 51903,
+    runProcess: async (_bin, _argv, onLine) => {
+      onLine('frame=51900');
+      onLine('progress=end');
+      return '';
+    }
+  }), err => err.code === 'frame_count_mismatch' && err.expectedFrames === 51903 && err.decodedFrames === 51900 && /expected 51903, decoded 51900/.test(err.message));
   await verifyTimestampIsolatedVideo({
     ffmpeg: 'ffmpeg',
     input: 'a.mkv',

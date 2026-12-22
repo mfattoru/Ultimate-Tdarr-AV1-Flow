@@ -211,7 +211,13 @@ const verifyTimestampIsolatedVideo=async({ffmpeg,input,index,threads,expectedFra
     }
   });
   if(!complete)throw Error('Timestamp-isolated decode did not report complete progress');
-  if(frames!==expectedFrames)throw Error(`Timestamp-isolated decode frame count differs: expected ${expectedFrames}, decoded ${frames}`);
+  if(frames!==expectedFrames){
+    const err=Error(`Timestamp-isolated decode frame count differs: expected ${expectedFrames}, decoded ${frames}`);
+    err.code='frame_count_mismatch';
+    err.expectedFrames=expectedFrames;
+    err.decodedFrames=frames;
+    throw err;
+  }
   return stderr;
 };
 const verifyCandidateDecodes=async({report,canUseQsv=true,candidatePacketTimestampsVerified=false,proactiveTimestampIsolated=false,audioTracks=[],sourceVideoIndex=0,runVideo,runAudio,checkSource,isCorruption})=>{

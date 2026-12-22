@@ -458,3 +458,8 @@ test('failure_reason wrapper ignores non-error cache reservation logs and captur
  assert.ok(exceededReason.includes('[Cache reservation] Seek-healing remux exceeded its granted output capacity (2000 bytes vs 1000); original retained.'));
  assert.doesNotMatch(exceededReason,/Reserved 1884715521 bytes/);
 });
+
+test('V16.23 timestamp-isolated decode verifies source decoded frame count when sampled packet count differs',()=>{
+ assert.ok(engine.includes("verifiedFramesIsPacketCount:outputFrameScan?.scanMode==='sampled'"),'verifyVideoTimeline must record whether verifiedFrames came from a sampled packet scan');
+ assert.ok(engine.includes("err?.code==='frame_count_mismatch'&&durationHints?.verifiedFramesIsPacketCount===true"),'timestamp-isolated decode must fall back to verifying source decoded frame count on sampled packet-count mismatch');
+});

@@ -264,13 +264,37 @@ one('  await runTimelineProcess(ffmpeg,decode);', '''  const seekHealDtsSlack=is
       if(mode==='timestamp-isolated'){
         const status="Validation: timestamp-isolated software decode";
         const isolatedEmitter=createStallSafeProgressEmitter({updateWorker,range:videoDecodeRange,status,minStep:0.01,defaultFps:undefined,resetOnStart:isRetry});
-        return await isolatedEmitter.run(()=>verifyTimestampIsolatedVideo({
-          ffmpeg,input:output,index:outputIndex,threads:getDecodeThreadCount(),expectedFrames:durationHints?.verifiedFrames,runProcess:runTimelineProcess,
-          onProgress:(frames,total,complete,fps)=>{
-            const ratio=total>0?Math.min(1,Math.max(0,frames/total)):0;
-            isolatedEmitter.update(complete?1:ratio,fps);
+        return await isolatedEmitter.run(async()=>{
+          try{
+            return await verifyTimestampIsolatedVideo({
+              ffmpeg,input:output,index:outputIndex,threads:getDecodeThreadCount(),expectedFrames:durationHints?.verifiedFrames,runProcess:runTimelineProcess,
+              onProgress:(frames,total,complete,fps)=>{
+                const ratio=total>0?Math.min(1,Math.max(0,frames/total)):0;
+                isolatedEmitter.update(complete?1:ratio,fps);
+              }
+            });
+          }catch(err){
+            if(err?.code==='frame_count_mismatch'&&durationHints?.verifiedFramesIsPacketCount===true){
+              if(typeof durationHints?.log==='function')durationHints.log(`[Validation decode] Timestamp-isolated decode produced ${err.decodedFrames} frames vs ${err.expectedFrames} packet(s) in sampled scan; verifying source decoded frame count.`);
+              try{
+                return await verifyTimestampIsolatedVideo({
+                  ffmpeg,input:file,index:sourceIndex,threads:getDecodeThreadCount(),expectedFrames:err.decodedFrames,runProcess:runTimelineProcess,
+                  onProgress:()=>{isolatedEmitter.update(0.99);}
+                });
+              }catch(sourceErr){
+                if(sourceErr?.code==='frame_count_mismatch'){
+                  const mismatch=Error(`Timestamp-isolated decode frame count differs: expected ${sourceErr.decodedFrames}, decoded ${err.decodedFrames}`);
+                  mismatch.code='frame_count_mismatch';
+                  mismatch.expectedFrames=sourceErr.decodedFrames;
+                  mismatch.decodedFrames=err.decodedFrames;
+                  throw mismatch;
+                }
+                throw err;
+              }
+            }
+            throw err;
           }
-        }));
+        });
       }
       const argv=mode==='qsv'?decode:withDecoderThreads(['-v','error','-xerror','-progress','pipe:1','-nostats','-i',output,'-map',`0:${outputIndex}`,'-f','null','-'],getDecodeThreadCount());
       const status=mode==='qsv'?"Validation: strict output video decode":"Validation: strict software video decode";
@@ -319,7 +343,7 @@ one('  await runTimelineProcess(ffmpeg,decode);', '''  const seekHealDtsSlack=is
       } finally {if(typeof assertSourceStable==='function')assertSourceStable();}
     }
   });''')
-one('  return await verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks);', '  return await validationStage(validationReport,"timelines",()=>verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks, expected.updateWorker, {source:resolveProbeDuration(src),output:resolveProbeDuration(dst),log:expected.log,verifiedFrames:outputFrameScan?.frames,strictCandidateFrames:candidateFrameTimestampsVerified || hasVerifiedCandidateFrameTimestamps(expected.sourceFrameScan, outputFrameScan),isSeekHeal:isStreamCopyFallback,progressPlan:expected.progressPlan || createStageProgressPlan({})}, expected.assertOriginalUnchanged, expected.audioTimestampRepairIndices || [],validationReport,useQsvDecode(video[0])),"rejected");')
+one('  return await verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks);', '  return await validationStage(validationReport,"timelines",()=>verifyVideoTimeline(ffprobeBin, expected.ffmpegBin || "ffmpeg", sourcePath, outputPath, sourceVideo.index, video[0].index, tracks, expected.updateWorker, {source:resolveProbeDuration(src),output:resolveProbeDuration(dst),log:expected.log,verifiedFrames:outputFrameScan?.frames,verifiedFramesIsPacketCount:outputFrameScan?.scanMode===\'sampled\',strictCandidateFrames:candidateFrameTimestampsVerified || hasVerifiedCandidateFrameTimestamps(expected.sourceFrameScan, outputFrameScan),isSeekHeal:isStreamCopyFallback,progressPlan:expected.progressPlan || createStageProgressPlan({})}, expected.assertOriginalUnchanged, expected.audioTimestampRepairIndices || [],validationReport,useQsvDecode(video[0])),"rejected");')
 one('    const specific = lines.filter(l => /error|failed|unsupported|invalid|cannot|only one of them|ratecontrol|qsv|vaapi/i.test(l));\n    const chosen = specific.length > 0 ? specific.slice(-3) : lines.slice(-3);\n    return chosen.join(" | ").substring(0, 240);',
 r'''    const specific = lines.filter(l => /\b(?:error|failed|unsupported|invalid|cannot|could not|only one of them|ratecontrol)\b/i.test(l)
       && !/discarding stream metadata .* because the stream is being re-encoded/i.test(l));

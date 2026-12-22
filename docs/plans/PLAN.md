@@ -1428,3 +1428,28 @@ Must run cleanly inside `arc_av1_monolithic` before returning `outputNumber: 5`:
 2. **Green Phase:** Implement `handoffToCpuWorker`, CPU→GPU bounce, proactive/reactive requeue triggers, and `tagsRequeue` graph nodes/edges in `scripts/build.py` and `scripts/build_validation.py`. Rebuild `flow.json`.
 3. **Verify:** Run `python3 scripts/stage_signatures.py --check-isolation` and `make check` (`build`, `test:coverage`, `git diff --check`).
 4. **Live Smoke Check (User/Node):** On the single Tdarr node, set `Transcode: CPU: 1, GPU: 2`, turn *"Allow GPU workers to do CPU tasks"* = **OFF**, import rebuilt `flow.json`, and verify 1 SVT-AV1 file + 2 QSV files run concurrently with a 2nd SVT-AV1 file waiting cleanly in Staging Queue (and verify whether `tagsRequeue` resumes directly at `arc_av1_monolithic` or restarts from `inputFile`).
+
+---
+
+# V16 Timestamp-Isolated Decode vs Sampled Packet-Count Mismatch Fix Plan
+
+## Change Categorization
+- **In-Place Bug Fix (Non-Breaking):** Fixes false-positive `[Validation inconclusive] Candidate video verification could not complete: source mapping 0:0: Timestamp-isolated decode frame count differs: expected 51903, decoded 51900` observed in production on `Only Murders in the Building (2021) - S06E06 - London Bridges [WEBDL-720p][EAC3 5.1]-KOGi.mkv`.
+  - Root cause: In default `sampled` frame scan mode (`TDARR_FRAME_SCAN_MODE=sampled`), `inspectVideoFrames` sets `outputFrameScan.frames = packetScan.frames` (video packet count, `51903`), not decoded frame count (`51900`). When `verifyTimestampIsolatedVideo` runs on a candidate whose source has undecodable/non-output packets (e.g. 3 leading/extra packets in `Only Murders S06E06`), `ffmpeg` decodes `51900` frames and fails the strict `frames !== expectedFrames` check against the `51903` packet count.
+  - Note on second production error (`Dune Part Three (2026) [WEBDL-1080p][AAC 2.0]-KOGi.mkv`): Confirmed not a flow bug; the source is a 24-minute looped-still-frame fake release (byte-identical packet sizes every 300s) that legitimately compresses to 16.60 MB (1.2%) and is rightly blocked by `[Size Guard] Output file undersized`.
+
+## Files Affected
+- [`src/validation.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/validation.js):
+  - In `verifyTimestampIsolatedVideo`, attach `code = 'frame_count_mismatch'`, `expectedFrames`, and `decodedFrames` to the thrown `Error` when `frames !== expectedFrames` (preserving the exact existing error message and string return value).
+- [`scripts/build.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build.py):
+  - Pass `verifiedFramesIsPacketCount: outputFrameScan?.scanMode === 'sampled'` in `durationHints` to `verifyVideoTimeline`.
+  - In `verifyVideoTimeline`'s `runVideo` (`mode === 'timestamp-isolated'`), when `verifyTimestampIsolatedVideo` throws `err.code === 'frame_count_mismatch'` and `durationHints?.verifiedFramesIsPacketCount === true`, verify the source video's timestamp-isolated decoded frame count (`verifyTimestampIsolatedVideo` on `file` at `sourceIndex` with `expectedFrames: err.decodedFrames`). If source decodes cleanly to the exact same frame count, accept; otherwise rethrow a clear `Timestamp-isolated decode frame count differs: expected <sourceDecoded>, decoded <candidateDecoded>` error.
+- [`tests/validation.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/validation.test.js) & [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js):
+  - Add unit tests for `frame_count_mismatch` error metadata on `verifyTimestampIsolatedVideo` and for `verifiedFramesIsPacketCount` source-decode fallback in `verifyVideoTimeline`.
+- [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json):
+  - Regenerate via `make check`.
+
+## Step-by-Step Execution Path (TDD)
+1. **Red Phase:** Add failing tests in `tests/validation.test.js` and `tests/flow.test.js`.
+2. **Green Phase:** Update `src/validation.js` and `scripts/build.py`; rebuild `flow.json`.
+3. **Verify:** Run `make check` (`python3 scripts/build.py`, `npm run test:coverage`, `git diff --check`) and `python3 scripts/stage_signatures.py --check-isolation`.
