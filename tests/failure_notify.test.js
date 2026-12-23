@@ -415,3 +415,19 @@ test('source corruption embed reports when release was blocklisted but delete fa
   assert.match(desc, /delete.*failed/i);
   assert.match(desc, /remain on disk/i);
 });
+
+test('looped fake source embed explains looped still-frame detection and Arr replacement', async () => {
+  const h = harness();
+  h.args.variables.user.failure_reason = '[Looped Fake Source] Confirmed looped still-frame release (2 unique frame(s) across 8 samples); output was 16.60 MB (1.2%).';
+  h.args.variables.user.arr_corruption_blocklist_status = 'blocklisted';
+  h.args.variables.user.arr_corruption_delete_status = 'deleted';
+  h.args.variables.user.arr_corruption_search_status = 'requested';
+  h.args.variables.user.arr_corruption_search_target = 'Radarr Movies';
+  await h.run(h.args);
+  assert.equal(h.requests.length, 1);
+  const embed = h.requests[0].body.embeds[0];
+  assert.match(embed.title, /error|fake|looped/i);
+  assert.match(embed.description, /looped still-frame/i);
+  assert.match(embed.description, /Radarr Movies/);
+  assert.match(embed.description, /deleted/i);
+});

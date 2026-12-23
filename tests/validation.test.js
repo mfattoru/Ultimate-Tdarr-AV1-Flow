@@ -855,3 +855,72 @@ test('validation covers remaining edge branches (diagnostics, stageLogger, decod
   );
   assert.equal(vidRes.get(0).outputDtsBackwardCount, 1);
 });
+
+test('V16.24 detectLoopedStillFrameSource identifies looped still-frame fakes and rejects real/short videos', async () => {
+  const { detectLoopedStillFrameSource } = require('../src/validation');
+  assert.equal(typeof detectLoopedStillFrameSource, 'function');
+
+  // Short video (< 120s) is never flagged
+  const shortRes = await detectLoopedStillFrameSource({
+    ffmpeg: 'ffmpeg',
+    sourcePath: 'short.mkv',
+    sourceVideoIndex: 0,
+    durationSec: 60,
+    runProcess: async () => { throw new Error('must not sample short video'); }
+  });
+  assert.equal(shortRes.isLooped, false);
+
+  // Looped 2-card fake over 1452s -> <= 2 unique hashes across 8 samples -> isLooped: true
+  const loopedRes = await detectLoopedStillFrameSource({
+    ffmpeg: 'ffmpeg',
+    sourcePath: 'dune-fake.mkv',
+    sourceVideoIndex: 0,
+    durationSec: 1452,
+    runProcess: async (_bin, argv, onLine) => {
+      const ss = Number(argv[argv.indexOf('-ss') + 1]);
+      const hash = ss < 700 ? 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' : 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      onLine('#format: frame checksums');
+      onLine(`0, 0, 0, 1, 2304, ${hash}`);
+      return '';
+    }
+  });
+  assert.equal(loopedRes.isLooped, true);
+  assert.equal(loopedRes.uniqueHashes, 2);
+  assert.equal(loopedRes.sampledCount, 8);
+  assert.ok(loopedRes.spanSec >= 60);
+
+  // Real movie with distinct frames at every sample -> isLooped: false
+  let idx = 0;
+  const realRes = await detectLoopedStillFrameSource({
+    ffmpeg: 'ffmpeg',
+    sourcePath: 'real.mkv',
+    sourceVideoIndex: 0,
+    durationSec: 5400,
+    runProcess: async (_bin, _argv, onLine) => {
+      idx += 1;
+      onLine(`0, 0, 0, 1, 2304, ${String(idx).padStart(32, '0')}`);
+      return '';
+    }
+  });
+  assert.equal(realRes.isLooped, false);
+  assert.equal(realRes.uniqueHashes, 8);
+
+  // Too few valid samples (< 6) -> isLooped: false
+  let sparseCalls = 0;
+  const sparseRes = await detectLoopedStillFrameSource({
+    ffmpeg: 'ffmpeg',
+    sourcePath: 'sparse.mkv',
+    sourceVideoIndex: 0,
+    durationSec: 1200,
+    runProcess: async (_bin, _argv, onLine) => {
+      sparseCalls += 1;
+      if (sparseCalls === 1) {
+        onLine('0, 0, 0, 1, 2304, cccccccccccccccccccccccccccccccc');
+        return '';
+      }
+      throw new Error('seek failed');
+    }
+  });
+  assert.equal(sparseRes.isLooped, false);
+  assert.equal(sparseRes.sampledCount, 1);
+});

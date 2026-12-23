@@ -472,4 +472,47 @@ const measureStreamTimelinesBatch = async (ffprobe, file, targets, runProcess, o
   }
   return results;
 };
-if(typeof module!=='undefined')module.exports={newValidationReport,validationFailure,validationUnavailable,validationStage,completeValidation,validateVideoPacketDts,verifySourceDecodeTimestampTies,validateRetainedAttachments,verifyCandidateDecodes,verifyTimestampIsolatedVideo,isVerificationInfrastructureDiagnostic,measureStreamTimelinesBatch};
+const detectLoopedStillFrameSource = async ({ ffmpeg, sourcePath, sourceVideoIndex = 0, durationSec, runProcess }) => {
+  if (!Number.isFinite(durationSec) || durationSec < 120 || typeof runProcess !== 'function') {
+    return { isLooped: false, sampledCount: 0, uniqueHashes: 0, spanSec: 0 };
+  }
+  const fractions = [0.1, 0.2, 0.3, 0.4, 0.5, 0.65, 0.75, 0.85];
+  const samples = [];
+  for (const frac of fractions) {
+    const ts = Number((durationSec * frac).toFixed(2));
+    let hash = null;
+    try {
+      await runProcess(
+        ffmpeg,
+        ['-v', 'error', '-ss', String(ts), '-i', sourcePath, '-map', `0:${sourceVideoIndex}`, '-frames:v', '1', '-vf', 'scale=64:36:flags=fast_bilinear,format=gray', '-f', 'framemd5', '-'],
+        line => {
+          const text = String(line || '').trim();
+          if (!text || text.startsWith('#')) return;
+          const parts = text.split(',');
+          const candidate = parts[parts.length - 1]?.trim();
+          if (/^[a-f0-9]{32}$/i.test(candidate)) hash = candidate.toLowerCase();
+        }
+      );
+    } catch (_) {}
+    if (hash) samples.push({ ts, hash });
+  }
+  if (samples.length < 6) {
+    return { isLooped: false, sampledCount: samples.length, uniqueHashes: new Set(samples.map(s => s.hash)).size, spanSec: 0 };
+  }
+  const counts = new Map();
+  for (const s of samples) counts.set(s.hash, (counts.get(s.hash) || 0) + 1);
+  const uniqueHashes = counts.size;
+  let dominantHash = null, dominantCount = 0;
+  for (const [h, c] of counts.entries()) {
+    if (c > dominantCount) { dominantHash = h; dominantCount = c; }
+  }
+  const dominantTimes = samples.filter(s => s.hash === dominantHash).map(s => s.ts);
+  const spanSec = dominantTimes.length >= 2 ? Math.max(...dominantTimes) - Math.min(...dominantTimes) : 0;
+  return {
+    isLooped: uniqueHashes <= 2 && spanSec >= 60,
+    sampledCount: samples.length,
+    uniqueHashes,
+    spanSec
+  };
+};
+if(typeof module!=='undefined')module.exports={newValidationReport,validationFailure,validationUnavailable,validationStage,completeValidation,validateVideoPacketDts,verifySourceDecodeTimestampTies,validateRetainedAttachments,verifyCandidateDecodes,verifyTimestampIsolatedVideo,isVerificationInfrastructureDiagnostic,measureStreamTimelinesBatch,detectLoopedStillFrameSource};

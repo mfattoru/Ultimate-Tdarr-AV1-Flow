@@ -1453,3 +1453,33 @@ Must run cleanly inside `arc_av1_monolithic` before returning `outputNumber: 5`:
 1. **Red Phase:** Add failing tests in `tests/validation.test.js` and `tests/flow.test.js`.
 2. **Green Phase:** Update `src/validation.js` and `scripts/build.py`; rebuild `flow.json`.
 3. **Verify:** Run `make check` (`python3 scripts/build.py`, `npm run test:coverage`, `git diff --check`) and `python3 scripts/stage_signatures.py --check-isolation`.
+
+---
+
+# V16.24 Looped Still-Frame Fake Detection & Arr Replacement Plan
+
+## Change Categorization
+- **In-Place Feature Addition (Non-Breaking):** Automatically detects looped still-frame fake releases (such as `Dune Part Three (2026) [WEBDL-1080p][AAC 2.0]-KOGi.mkv`) when `[Size Guard] Output file undersized` triggers, and routes them through the existing Arr blocklist + delete + search pipeline (`arr_action.js`) and Discord failure notifier (`failure_notify.js`).
+
+## Files Affected
+- [`src/validation.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/validation.js):
+  - Add `detectLoopedStillFrameSource({ ffmpeg, sourcePath, sourceVideoIndex, durationSec, runProcess })`:
+    - Requires `durationSec >= 120`.
+    - Samples 8 timestamps across `10%–85%` of `durationSec` using `ffmpeg -v error -ss <t> -i <sourcePath> -map 0:<idx> -frames:v 1 -vf scale=64:36:flags=fast_bilinear,format=gray -f framemd5 -`.
+    - Confirms `isLooped: true` only when `>= 6` samples succeed, `uniqueHashes <= 2`, and the dominant hash spans `>= 60s`.
+- [`scripts/build_additions.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build_additions.py):
+  - Inside `if (isUndersized)` (before deleting `outputPath`), verify candidate duration matches `durationSec` (within `max(5s, 5%)`) so truncated encodes are never misclassified, then run `detectLoopedStillFrameSource`.
+  - When `isLooped` is true, set `args.variables.user.failure_reason` with `[Looped Fake Source]` prefix so `arr_action.js` and `failure_notify.js` act on it.
+- [`src/arr_action.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/arr_action.js):
+  - Recognize `/\[looped fake source\]/i` as `loopedFakeSource` in `sourceCorruption`, enabling automatic Arr blocklist, file deletion (respecting `TDARR_ARR_DELETE_CORRUPT`), and replacement search.
+- [`src/failure_notify.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/failure_notify.js):
+  - Add `looped_fake_source` classification in `humanizeFailure` so Discord alerts clearly explain the looped-still-frame detection and Arr replacement action.
+- [`tests/validation.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/validation.test.js), [`tests/arr_action.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/arr_action.test.js), [`tests/failure_notify.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/failure_notify.test.js), [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js):
+  - Add TDD unit and wiring tests for `detectLoopedStillFrameSource`, Arr blocklist+delete+search on `[Looped Fake Source]`, `failure_notify` classification, and `isUndersized` engine wiring.
+- [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json):
+  - Regenerate via `make check`.
+
+## Step-by-Step Execution Path (TDD)
+1. **Red Phase:** Add failing tests in `tests/validation.test.js`, `tests/arr_action.test.js`, `tests/failure_notify.test.js`, and `tests/flow.test.js`.
+2. **Green Phase:** Implement `detectLoopedStillFrameSource` in `src/validation.js`, `arr_action.js` trigger, `failure_notify.js` classification, and `build_additions.py` wiring; rebuild `flow.json`.
+3. **Verify:** Run `make check` (`python3 scripts/build.py`, `npm run test:coverage`, `git diff --check`) and `python3 scripts/stage_signatures.py --check-isolation`.

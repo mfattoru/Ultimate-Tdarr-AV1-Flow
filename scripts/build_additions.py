@@ -2,6 +2,22 @@
 import re
 
 one('  if (isUndersized) {', '''  if (isUndersized) {
+    if (!isAlreadyAV1 && !quarantinedCandidate && Number.isFinite(durationSec) && durationSec >= 120 && fs.existsSync(outputPath)) {
+      try {
+        const outProbe = probeFile(ffprobeBin, outputPath);
+        const outDur = resolveProbeDuration(outProbe);
+        if (Number.isFinite(outDur) && Math.abs(outDur - durationSec) <= Math.max(5, durationSec * 0.05)) {
+          const looped = await detectLoopedStillFrameSource({ ffmpeg: ffmpegBin, sourcePath: inputPath, sourceVideoIndex: mainVideo.index, durationSec, runProcess: runTimelineProcess });
+          if (looped.isLooped) {
+            const fakeMsg = `[Looped Fake Source] Confirmed looped still-frame release (${looped.uniqueHashes} unique frame(s) across ${looped.sampledCount} samples spanning ${Math.round(looped.spanSec)}s); output was ${newSizeMB.toFixed(2)} MB (${ratioPct.toFixed(1)}%).`;
+            log(fakeMsg);
+            args.variables.user.failure_reason = fakeMsg;
+          }
+        }
+      } catch (loopErr) {
+        log(`[Looped Fake Check] Skipped due to probe error: ${loopErr.message || loopErr}`);
+      }
+    }
     if (quarantinedCandidate) {
       const sizeFailureReport={version:1,outcome:"rejected",stage:"size_policy",checks:[{stage:"size_policy",outcome:"rejected",code:"candidate_size_policy"}],failure:{outcome:"rejected",stage:"size_policy",code:"candidate_size_policy",message:`Quarantined candidate failed the current size floor (${newSizeMB.toFixed(2)} MB, ${ratioPct.toFixed(1)}% of source).`}};
       args.variables.user.validation_report=sizeFailureReport;

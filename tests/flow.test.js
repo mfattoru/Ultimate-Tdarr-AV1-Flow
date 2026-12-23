@@ -463,3 +463,8 @@ test('V16.23 timestamp-isolated decode verifies source decoded frame count when 
  assert.ok(engine.includes("verifiedFramesIsPacketCount:outputFrameScan?.scanMode==='sampled'"),'verifyVideoTimeline must record whether verifiedFrames came from a sampled packet scan');
  assert.ok(engine.includes("err?.code==='frame_count_mismatch'&&durationHints?.verifiedFramesIsPacketCount===true"),'timestamp-isolated decode must fall back to verifying source decoded frame count on sampled packet-count mismatch');
 });
+
+test('V16.24 undersized guard probes for looped still-frame fake sources and tags [Looped Fake Source]',()=>{
+ assert.ok(engine.includes('detectLoopedStillFrameSource({'),'isUndersized must invoke detectLoopedStillFrameSource before deleting candidate');
+ assert.ok(engine.includes('[Looped Fake Source]'),'engine must tag confirmed looped still-frame fakes for Arr replacement');
+});

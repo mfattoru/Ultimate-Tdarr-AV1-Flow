@@ -515,3 +515,27 @@ test('nested library path matching a different Sonarr series with zero matching 
   assert.equal(mocks.anime.calls.length, 0);
   assert.equal(mocks.movie.calls.length, 0);
 });
+
+test('looped fake source triggers Radarr blocklist, delete, and replacement search', { skip: !envConfigReady }, async () => {
+  const contentRoot = '/mnt/media/movies/Dune Part Three ()';
+  const fileName = 'Dune Part Three (2026) [WEBDL-1080p][AAC 2.0]-KOGi.mkv';
+  const releaseTitle = 'Dune.Part.Three.2026.1080p.WEB-DL-KOGi';
+  const mocks = {
+    anime: startMock('sonarr', '/mnt/media/anime/Other', 'Other.mkv', 81),
+    tv: startMock('sonarr', '/mnt/media/tv/Other', 'Other.mkv', 82),
+    movie: createExtendedMock('radarr', contentRoot, fileName, 83, {
+      sceneName: releaseTitle,
+      history: [
+        { id: 902, movieId: 83, eventType: 'downloadFolderImported', downloadId: 'dl-fake', sourceTitle: releaseTitle, date: '2026-12-21T09:00:00Z', data: { fileId: '501', importedPath: `${contentRoot}/${fileName}` } },
+        { id: 901, movieId: 83, eventType: 'grabbed', downloadId: 'dl-fake', sourceTitle: releaseTitle, date: '2026-12-21T08:50:00Z', data: {} }
+      ]
+    })
+  };
+  const user = await invoke(`${contentRoot}/${fileName}`, '[Looped Fake Source] Confirmed looped still-frame release (2 unique frame(s) across 8 samples); output was 16.60 MB (1.2%).', testEnvironment(mocks), mocks);
+  assert.equal(user.arr_corruption_blocklist_status, 'blocklisted');
+  assert.equal(user.arr_corruption_delete_status, 'deleted');
+  assert.equal(user.arr_corruption_search_status, 'requested');
+  assert.ok(mocks.movie.calls.some(c => c.method === 'POST' && c.path === '/api/v3/history/failed/901'));
+  assert.ok(mocks.movie.calls.some(c => c.method === 'DELETE' && c.path.startsWith('/api/v3/moviefile/')));
+  assert.ok(mocks.movie.calls.some(c => c.method === 'POST' && c.path === '/api/v3/command' && c.body?.name === 'MoviesSearch'));
+});

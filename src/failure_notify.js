@@ -58,6 +58,15 @@ const humanizeFailure = (reason,validationReport,quarantineEntry) => {
   const knownVideoDamage = /\[video guard\].*ffprobe (?:exited 0 but emitted stderr|failed \([^)]*\))/i.test(text)
     && /invalid nal unit(?: size| type)?|error splitting the input into nal units|missing picture in access unit|corrupt decoded frame|invalid data found when processing input|invalid bitstream|corrupt packet|packet corrupt|invalid obu|error parsing obu|invalid frame marker|invalid sync code|could not find ref with poc|concealing \d+.*(?:dc|ac|mv) errors|premature end of file|truncated (?:packet|frame)|unexpected end of file/i.test(text);
   const verifiedSourceDamage = /\[source media corruption\]/i.test(text);
+  if (/\[looped fake source\]/i.test(text)) {
+    return {
+      category: 'looped_fake_source', severity: 'error',
+      summary: 'Tdarr confirmed the source is a looped still-frame fake release (identical video frames repeated across the full runtime) after AV1 encoding compressed it below the size floor.',
+      fileState: 'The undersized candidate was discarded.',
+      action: 'The flow blocklisted this release in Arr, removed the fake file (unless TDARR_ARR_DELETE_CORRUPT is disabled), and requested a replacement search.',
+      details
+    };
+  }
   if (knownVideoDamage || verifiedSourceDamage) {
     const h264Nal = /\[h264(?:\s|@|\])/i.test(text) && /invalid nal unit|error splitting the input into nal units|missing picture in access unit/i.test(text);
     const audioDamage = /audio source stream/i.test(text);
@@ -222,6 +231,7 @@ module.exports = async (args) => {
     const hasLifecycleTracking = (blocklistStatus && !['not_applicable', 'not_attempted'].includes(blocklistStatus))
       || (deleteStatus && !['not_applicable', 'not_attempted'].includes(deleteStatus));
     const icon = isoRemoved || explanation.severity === 'warning' ? '⚠️' : '❌';
+    const titlePrefix = explanation.category === 'looped_fake_source' ? 'Fake/Looped: ' : '';
     const description = [];
     if (isoRemoved) {
       description.push('⚠️ **Action:** The ISO disc image was deleted from the library.');
@@ -250,7 +260,7 @@ module.exports = async (args) => {
         if (displayable) description.push(`**Value for arc_force_fresh_path:**\n\`\`\`\n${originalPath}\n\`\`\``);
         else description.push('The original path could not be safely displayed; copy the full node-visible library path from the Tdarr job.');
       }
-      if (explanation.category === 'source_media_corruption') {
+      if (explanation.category === 'source_media_corruption' || explanation.category === 'looped_fake_source') {
         if (!hasLifecycleTracking) {
           if (corruptionSearchStatus === 'requested') description.push(`📡 **Arr:** ${corruptionSearchTarget} accepted a targeted search. The original remains in place; a replacement is not guaranteed unless an available release meets your profile and upgrade rules.`);
           else if (corruptionSearchStatus === 'failed') description.push('📡 **Arr:** The targeted search could not be submitted. Check the Arr connection/log and search manually if needed. The original remains in place.');
@@ -296,7 +306,7 @@ module.exports = async (args) => {
       description.push(`⏱️ **Duration:** ${duration}`);
     }
     const body = JSON.stringify({embeds:[{
-      title:`${icon} ${name}`,
+      title:`${icon} ${titlePrefix}${name}`,
       description:description.join('\n'),
       color:isoRemoved||explanation.severity==='warning' ? 15105570 : 15158332,
       footer:{text:isoRemoved ? (arrStatus === 'requested' ? 'Tdarr AV1 Flow • ISO deleted • Arr rescan requested' : 'Tdarr AV1 Flow • ISO deleted • Arr rescan needs attention') : qualityFloor ? 'Tdarr AV1 Flow • Quality floor reached' : `Tdarr AV1 Flow • ${explanation.category.replace(/_/g,' ')}`},
