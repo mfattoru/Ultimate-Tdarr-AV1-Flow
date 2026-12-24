@@ -104,6 +104,7 @@ SYMBOL_STAGE_MAP: dict[str, dict[str, tuple[str, ...]]] = {
         "buildAv1MetadataBsfArg": ("encode",),
         "buildVideoEncodeFilterChain": ("encode",),
         "compareVideoTimestamps": ("decode",),
+    "detectFrozenVideoTimestamps": ("decode",),
         "hasVerifiedCandidateFrameTimestamps": ("decode",),
         "verifySampledPrefixTimestampsWithBestEffort": ("decode",),
         "validateHlg": ("decode",),

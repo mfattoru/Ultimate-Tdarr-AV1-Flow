@@ -2500,3 +2500,31 @@ test('V16.26 luminance-only mastering display metadata reports incomplete static
   fs.rmSync(tempDir,{recursive:true,force:true});
  }
 });
+
+test('detectFrozenVideoTimestamps flags sustained identical PTS runs as corrupt while ignoring short ties and advancing PTS',()=>{
+ const detect=p.testDetectFrozenVideoTimestamps;
+ assert.equal(typeof detect,'function');
+ // Normal advancing 24fps stream -> not frozen
+ const advancing=Array.from({length:250},(_,i)=>Number((i*1001/24000).toFixed(6)));
+ assert.equal(detect({frames:advancing.length,timestamps:advancing}).frozen,false);
+ // Short duplicate tie run (e.g. 5 frames) -> not frozen
+ const shortTie=advancing.slice();
+ for(let i=100;i<105;i++)shortTie[i]=shortTie[99];
+ const shortRes=detect({frames:shortTie.length,timestamps:shortTie});
+ assert.equal(shortRes.frozen,false);
+ assert.equal(shortRes.maxRun,6);
+ assert.equal(shortRes.totalDuplicateTies,5);
+ // Yellow Mirror-style frozen tail (1537 consecutive frames stuck at 1513.554s) -> frozen
+ const frozenTail=Array.from({length:300},(_,i)=>i<50?Number((1511.5+i*0.0417).toFixed(3)):1513.554);
+ const tailRes=detect({frames:frozenTail.length,timestamps:frozenTail});
+ assert.equal(tailRes.frozen,true);
+ assert.equal(tailRes.maxRun,250);
+ assert.equal(tailRes.startIndex,50);
+ assert.equal(tailRes.endIndex,299);
+ assert.equal(tailRes.timestamp,1513.554);
+ // Missing or NaN timestamps -> safe non-frozen result (handled by compareVideoTimestamps)
+ assert.equal(detect({frames:0,timestamps:[]}).frozen,false);
+ assert.equal(detect(null).frozen,false);
+ const nanRun=Array.from({length:120},()=>NaN);
+ assert.equal(detect({frames:nanRun.length,timestamps:nanRun}).frozen,false);
+});

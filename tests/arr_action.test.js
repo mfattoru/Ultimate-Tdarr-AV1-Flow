@@ -539,3 +539,32 @@ test('looped fake source triggers Radarr blocklist, delete, and replacement sear
   assert.ok(mocks.movie.calls.some(c => c.method === 'DELETE' && c.path.startsWith('/api/v3/moviefile/')));
   assert.ok(mocks.movie.calls.some(c => c.method === 'POST' && c.path === '/api/v3/command' && c.body?.name === 'MoviesSearch'));
 });
+
+test('frozen video timestamp source corruption triggers Radarr blocklist, delete, and replacement search', { skip: !envConfigReady }, async () => {
+  const contentRoot = '/mnt/media/movies/Yellow Mirror (2026)';
+  const fileName = 'Yellow Mirror (2026) [DSNP][WEBDL-1080p][EAC3 5.1]-STRiKES.mkv';
+  const releaseTitle = 'Yellow.Mirror.2026.DSNP.1080p.WEB-DL-STRiKES';
+  const mocks = {
+    anime: startMock('sonarr', '/mnt/media/anime/Other', 'Other.mkv', 91),
+    tv: startMock('sonarr', '/mnt/media/tv/Other', 'Other.mkv', 92),
+    movie: createExtendedMock('radarr', contentRoot, fileName, 93, {
+      sceneName: releaseTitle,
+      history: [
+        { id: 912, movieId: 93, eventType: 'downloadFolderImported', downloadId: 'dl-frozen', sourceTitle: releaseTitle, date: '2026-12-21T09:00:00Z', data: { fileId: '502', importedPath: `${contentRoot}/${fileName}` } },
+        { id: 911, movieId: 93, eventType: 'grabbed', downloadId: 'dl-frozen', sourceTitle: releaseTitle, date: '2026-12-21T08:50:00Z', data: {} }
+      ]
+    })
+  };
+  const user = await invoke(
+    `${contentRoot}/${fileName}`,
+    '[Source media corruption] Frozen video timestamps: 1537 consecutive frames (indexes 36291..37827) stuck at 1513.554s; source timestamps are corrupt',
+    testEnvironment(mocks),
+    mocks
+  );
+  assert.equal(user.arr_corruption_blocklist_status, 'blocklisted');
+  assert.equal(user.arr_corruption_delete_status, 'deleted');
+  assert.equal(user.arr_corruption_search_status, 'requested');
+  assert.ok(mocks.movie.calls.some(c => c.method === 'POST' && c.path === '/api/v3/history/failed/911'));
+  assert.ok(mocks.movie.calls.some(c => c.method === 'DELETE' && c.path.startsWith('/api/v3/moviefile/')));
+  assert.ok(mocks.movie.calls.some(c => c.method === 'POST' && c.path === '/api/v3/command' && c.body?.name === 'MoviesSearch'));
+});

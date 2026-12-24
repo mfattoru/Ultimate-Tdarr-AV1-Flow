@@ -1732,6 +1732,40 @@ const compareVideoTimestamps = (source, output) => {
     if (delta>tolerance) throw Error(`Video presentation timestamp differs at frame ${i} by ${delta.toFixed(3)}s (tolerance 0.050s)`);
   }
 };
+const detectFrozenVideoTimestamps = (frameScan, minRun = 100) => {
+  const timestamps = Array.isArray(frameScan?.timestamps) ? frameScan.timestamps : [];
+  let maxRun = 0, startIndex = -1, endIndex = -1, timestamp = null, totalDuplicateTies = 0;
+  let runStart = -1, runCount = 0, runTs = null;
+  for (let i = 0; i < timestamps.length; i++) {
+    const value = timestamps[i];
+    if (!Number.isFinite(value)) {
+      runStart = -1; runCount = 0; runTs = null;
+      continue;
+    }
+    if (runTs !== null && Math.abs(value - runTs) < 1e-6) {
+      runCount++;
+      totalDuplicateTies++;
+    } else {
+      runStart = i;
+      runCount = 1;
+      runTs = value;
+    }
+    if (runCount > maxRun) {
+      maxRun = runCount;
+      startIndex = runStart;
+      endIndex = i;
+      timestamp = runTs;
+    }
+  }
+  return {
+    frozen: maxRun >= minRun,
+    maxRun,
+    startIndex,
+    endIndex,
+    timestamp,
+    totalDuplicateTies
+  };
+};
 const hasVerifiedCandidateFrameTimestamps = (sourceScan, outputScan) => {
   if (!sourceScan || !outputScan) return false;
   if (!Array.isArray(sourceScan.timestamps) || sourceScan.timestamps.length !== sourceScan.frames) return false;

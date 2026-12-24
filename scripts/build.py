@@ -908,6 +908,10 @@ one('  const vCodec = (mainVideo.codec_name || "").toLowerCase();', '''  const m
     if (frameScan.interlaced) throw Error("Interlaced video frames are unsupported");
     if (frameScan.colorInfo.conflict) throw Error("Source frame color signaling conflicts with the stream");
     validateSdrFrameSignaling(preflightBasic,frameScan,mainVideo);
+    const frozenTimestamps=detectFrozenVideoTimestamps(frameScan);
+    if (frozenTimestamps.frozen) {
+      throw Error(`[Source media corruption] Frozen video timestamps: ${frozenTimestamps.maxRun} consecutive frames (indexes ${frozenTimestamps.startIndex}..${frozenTimestamps.endIndex}) stuck at ${frozenTimestamps.timestamp.toFixed(3)}s; source timestamps are corrupt`);
+    }
     log(`[Source precheck] Scanned ${frameScan.frames} frames${frameScan.scanMode==="sampled"?` (sampled ${frameScan.sampledFrames} decoded frames)`:""} in ${((Date.now()-sourceScanStartedAt)/1000).toFixed(2)}s.`);
   } catch (err) {
     const detail=String(err?.message || err);
@@ -1244,8 +1248,15 @@ one('''  if (!isAlreadyAV1 && isHdr) {
     pipelineMode = "Software SVT-AV1 HDR candidate revalidation";
     log(`[Arc AV1] Revalidating a quarantined SVT-AV1 HDR candidate against the current checks.`);
   } else if (softwareHdrFallback) {
-    pipelineMode = "Software SVT-AV1 HDR encode (proactive QSV green-y clamp avoidance)";
-    log(`[Arc AV1] Source mastering display green-y coordinate exceeds the Intel QSV AV1 clamp limit; routing proactively to SVT-AV1 CRF 28 to preserve HDR metadata.`);
+    if (qsvHdrClampRetryEligible || ['proactive_green_y_clamp', 'reactive_green_y_clamp'].includes(svtRequireCpuState?.reason)) {
+      pipelineMode = "Software SVT-AV1 HDR encode (proactive QSV green-y clamp avoidance)";
+      log(`[Arc AV1] Source mastering display green-y coordinate exceeds the Intel QSV AV1 clamp limit; routing proactively to SVT-AV1 CRF 28 to preserve HDR metadata.`);
+    } else if (svtCpuRequeueActive && svtRequireCpuState?.reason === "non_monotonic_dts") {
+      pipelineMode = `Software SVT-AV1 ${isHdr ? "HDR " : ""}encode (QSV Non-monotonic DTS avoidance)`;
+      log(`[Arc AV1] Routing to SVT-AV1 CRF 28 on CPU worker to avoid QSV Non-monotonic DTS mux error.`);
+    } else {
+      pipelineMode = `Software SVT-AV1 ${isHdr ? "HDR " : ""}encode`;
+    }
   }''')
 one('    cmdArgs.push("-i", inputPath);', '    if (hdrMasterOverride && !forceStreamCopy) cmdArgs.push("-mastering_display", hdrMasterOverride);\n    if (hdrLightOverride && !forceStreamCopy) cmdArgs.push("-content_light", hdrLightOverride);\n    if (useHybrid && !forceStreamCopy) cmdArgs.push("-threads", String(getDecodeThreadCount()));\n    cmdArgs.push("-i", inputPath);\n    if (is12Bit && !forceStreamCopy) cmdArgs.push("-sws_dither", "ed");')
 one('    if (useHybrid && !forceStreamCopy) cmdArgs.push("-threads", String(getDecodeThreadCount()));', '    if ((useHybrid || useSoftwareFallback) && !forceStreamCopy) cmdArgs.push("-threads", String(getDecodeThreadCount()));')

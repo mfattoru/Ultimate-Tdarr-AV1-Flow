@@ -35,6 +35,7 @@ const engineExports = {
   testWithDecoderThreads: 'withDecoderThreads',
   testL6: 'parseDolbyLevel6',
   testCompareTimes: 'compareVideoTimestamps',
+  testDetectFrozenVideoTimestamps: 'detectFrozenVideoTimestamps',
   testHlg: 'validateHlg',
   testProcess: 'runTimelineProcess',
   testSdrSignal: 'isVerifiedSdr',

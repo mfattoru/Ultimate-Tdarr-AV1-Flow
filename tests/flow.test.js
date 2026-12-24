@@ -469,3 +469,16 @@ test('V16.24 undersized guard probes for looped still-frame fake sources and tag
  assert.ok(engine.includes('[Looped Fake Source]'),'engine must tag confirmed looped still-frame fakes for Arr replacement');
  assert.ok(!engine.includes('probeFile('),'engine must not reference undefined probeFile helper');
 });
+
+test('source precheck detects frozen video timestamps and tags [Source media corruption]',()=>{
+ assert.ok(engine.includes('detectFrozenVideoTimestamps(frameScan)'),'source precheck must invoke detectFrozenVideoTimestamps(frameScan)');
+ assert.ok(engine.includes('[Source media corruption] Frozen video timestamps:'),'frozen video timestamps must trigger [Source media corruption] for Arr blocklist/delete/refetch');
+});
+
+test('non_monotonic_dts SVT-AV1 CPU requeue logs DTS avoidance instead of green-y clamp HDR message',()=>{
+ const idx=engine.indexOf('} else if (softwareHdrFallback) {');
+ assert.ok(idx>0,'expected softwareHdrFallback logging block');
+ const block=engine.slice(idx,idx+900);
+ assert.ok(block.includes('non_monotonic_dts'),'softwareHdrFallback log block must branch on non_monotonic_dts');
+ assert.ok(block.includes('qsvHdrClampRetryEligible'),'green-y clamp message must be gated on clamp eligibility or clamp requeue reason');
+});
