@@ -470,6 +470,13 @@ test('V16.24 undersized guard probes for looped still-frame fake sources and tag
  assert.ok(!engine.includes('probeFile('),'engine must not reference undefined probeFile helper');
 });
 
+test('wrapper preserves [Looped Fake Source] reason instead of overwriting it with [Size Guard]',()=>{
+ const wrapperStart=engine.indexOf('const runV6ArcJob = module.exports;');
+ assert.ok(wrapperStart>0,'expected wrapper around runV6ArcJob');
+ const wrapper=engine.slice(wrapperStart);
+ assert.ok(wrapper.includes('looped fake source'),'wrapper reason/relevant regex must capture [Looped Fake Source] so [Size Guard] does not overwrite it');
+});
+
 test('source precheck detects frozen video timestamps and tags [Source media corruption]',()=>{
  assert.ok(engine.includes('detectFrozenVideoTimestamps(frameScan)'),'source precheck must invoke detectFrozenVideoTimestamps(frameScan)');
  assert.ok(engine.includes('[Source media corruption] Frozen video timestamps:'),'frozen video timestamps must trigger [Source media corruption] for Arr blocklist/delete/refetch');

@@ -241,7 +241,7 @@ module.exports = async (args) => {
       else if (arrStatus === 'skipped') description.push('📡 **Arr:** This path did not match a configured library, so no rescan request was sent.');
       else description.push('📡 **Arr:** No accepted rescan request was recorded; check the Arr logs.');
     } else {
-      const deletedViaArr = explanation.category === 'source_media_corruption' && deleteStatus === 'deleted';
+      const deletedViaArr = (explanation.category === 'source_media_corruption' || explanation.category === 'looped_fake_source') && deleteStatus === 'deleted';
       const fileState = deletedViaArr
         ? `The bad release was blocklisted and the corrupt original was deleted via ${corruptionSearchTarget} so Arr can fetch a different release.`
         : explanation.fileState;

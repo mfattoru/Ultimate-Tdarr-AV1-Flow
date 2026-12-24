@@ -187,11 +187,11 @@ module.exports = async (args) => {
     const text=String(message || '');
     const cacheFailure=(/\\[cache reservation\\]/i.test(text) && !/\\[cache reservation\\]\\s+(?:reserved|skipping|cannot determine|cannot inspect|expanded|lease heartbeat failed|release failed)/i.test(text) && !/trying the next candidate/i.test(text))
       || /no cache directory has enough unreserved space|exceeded its granted output capacity|insufficient available (?:system ram|capacity)(?!.*trying the next candidate)/i.test(text);
-    const relevant=cacheFailure || /safety check failed|source media corruption|iso guard|\\[hdr guard\\]|\\[video guard\\]|\\[original guard\\]|\\[arc gpu\\]|\\[probe\\]|\\[quarantine\\]|transcode execution failed|\\[size guard\\]|job failed|file not found|no valid video|incompatible pixel/i.test(text);
+    const relevant=cacheFailure || /safety check failed|source media corruption|looped fake source|iso guard|\\[hdr guard\\]|\\[video guard\\]|\\[original guard\\]|\\[arc gpu\\]|\\[probe\\]|\\[quarantine\\]|transcode execution failed|\\[size guard\\]|job failed|file not found|no valid video|incompatible pixel/i.test(text);
     if (relevant && !/ICQ \\d+ reached the source size/i.test(text)) {
       if (!fallbackReason) fallbackReason=text;
       if (/seek-healing remux/i.test(text)) remuxDetail=text;
-      else if (cacheFailure || /safety check failed|source media corruption|iso guard|\\[hdr guard\\]|\\[video guard\\]|\\[original guard\\]|\\[arc gpu\\]|\\[probe\\]|\\[quarantine\\]|transcode execution failed|\\[size guard\\] no smaller output at icq|job failed|file not found|no valid video|incompatible pixel/i.test(text)) reason=text;
+      else if (cacheFailure || /safety check failed|source media corruption|looped fake source|iso guard|\\[hdr guard\\]|\\[video guard\\]|\\[original guard\\]|\\[arc gpu\\]|\\[probe\\]|\\[quarantine\\]|transcode execution failed|\\[size guard\\] no smaller output at icq|job failed|file not found|no valid video|incompatible pixel/i.test(text)) reason=text;
     }
     if (typeof previous === 'function') { try { previous(message); } catch (_) {} }
   };

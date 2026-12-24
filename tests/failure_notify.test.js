@@ -430,4 +430,5 @@ test('looped fake source embed explains looped still-frame detection and Arr rep
   assert.match(embed.description, /looped still-frame/i);
   assert.match(embed.description, /Radarr Movies/);
   assert.match(embed.description, /deleted/i);
+  assert.match(embed.description, /\*\*File state:\*\*.*deleted via Radarr Movies/i);
 });
