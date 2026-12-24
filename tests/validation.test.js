@@ -889,6 +889,23 @@ test('V16.24 detectLoopedStillFrameSource identifies looped still-frame fakes an
   assert.equal(loopedRes.sampledCount, 8);
   assert.ok(loopedRes.spanSec >= 60);
 
+  // Repeating short-clip loop (e.g. 7 unique hashes across 8 samples, 2 matching >= 60s apart) -> isLooped: true
+  const clipHashes = ['11'.repeat(16), '22'.repeat(16), '33'.repeat(16), '44'.repeat(16), '55'.repeat(16), '44'.repeat(16), '66'.repeat(16), '77'.repeat(16)];
+  let clipIdx = 0;
+  const clipLoopRes = await detectLoopedStillFrameSource({
+    ffmpeg: 'ffmpeg',
+    sourcePath: 'dune-clip-loop.mkv',
+    sourceVideoIndex: 0,
+    durationSec: 1452.962,
+    runProcess: async (_bin, _argv, onLine) => {
+      onLine(`0, 0, 0, 1, 2304, ${clipHashes[clipIdx++]}`);
+      return '';
+    }
+  });
+  assert.equal(clipLoopRes.isLooped, true);
+  assert.equal(clipLoopRes.uniqueHashes, 7);
+  assert.ok(clipLoopRes.spanSec >= 60);
+
   // Real movie with distinct frames at every sample -> isLooped: false
   let idx = 0;
   const realRes = await detectLoopedStillFrameSource({

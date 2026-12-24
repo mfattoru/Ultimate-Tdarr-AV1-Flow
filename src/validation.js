@@ -509,7 +509,7 @@ const detectLoopedStillFrameSource = async ({ ffmpeg, sourcePath, sourceVideoInd
   const dominantTimes = samples.filter(s => s.hash === dominantHash).map(s => s.ts);
   const spanSec = dominantTimes.length >= 2 ? Math.max(...dominantTimes) - Math.min(...dominantTimes) : 0;
   return {
-    isLooped: uniqueHashes <= 2 && spanSec >= 60,
+    isLooped: dominantCount >= 2 && spanSec >= 60,
     sampledCount: samples.length,
     uniqueHashes,
     spanSec
