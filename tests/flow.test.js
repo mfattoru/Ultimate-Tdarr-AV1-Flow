@@ -462,6 +462,10 @@ test('failure_reason wrapper ignores non-error cache reservation logs and captur
 test('V16.23 timestamp-isolated decode verifies source decoded frame count when sampled packet count differs',()=>{
  assert.ok(engine.includes("verifiedFramesIsPacketCount:outputFrameScan?.scanMode==='sampled'"),'verifyVideoTimeline must record whether verifiedFrames came from a sampled packet scan');
  assert.ok(engine.includes("err?.code==='frame_count_mismatch'&&durationHints?.verifiedFramesIsPacketCount===true"),'timestamp-isolated decode must fall back to verifying source decoded frame count on sampled packet-count mismatch');
+ const fallbackIdx=engine.indexOf("err?.code==='frame_count_mismatch'&&durationHints?.verifiedFramesIsPacketCount===true");
+ const fallbackBlock=engine.slice(fallbackIdx,fallbackIdx+500);
+ assert.ok(fallbackBlock.includes('input:source,'),'timestamp-isolated fallback must pass source (not undefined file) to verifyTimestampIsolatedVideo');
+ assert.ok(!fallbackBlock.includes('input:file,'),'timestamp-isolated fallback must not reference undefined variable file');
 });
 
 test('V16.24 undersized guard probes for looped still-frame fake sources and tags [Looped Fake Source]',()=>{

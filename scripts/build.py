@@ -278,7 +278,7 @@ one('  await runTimelineProcess(ffmpeg,decode);', '''  const seekHealDtsSlack=is
               if(typeof durationHints?.log==='function')durationHints.log(`[Validation decode] Timestamp-isolated decode produced ${err.decodedFrames} frames vs ${err.expectedFrames} packet(s) in sampled scan; verifying source decoded frame count.`);
               try{
                 return await verifyTimestampIsolatedVideo({
-                  ffmpeg,input:file,index:sourceIndex,threads:getDecodeThreadCount(),expectedFrames:err.decodedFrames,runProcess:runTimelineProcess,
+                  ffmpeg,input:source,index:sourceIndex,threads:getDecodeThreadCount(),expectedFrames:err.decodedFrames,runProcess:runTimelineProcess,
                   onProgress:()=>{isolatedEmitter.update(0.99);}
                 });
               }catch(sourceErr){
