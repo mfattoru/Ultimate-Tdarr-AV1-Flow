@@ -475,6 +475,9 @@ test('wrapper preserves [Looped Fake Source] reason instead of overwriting it wi
  assert.ok(wrapperStart>0,'expected wrapper around runV6ArcJob');
  const wrapper=engine.slice(wrapperStart);
  assert.ok(wrapper.includes('looped fake source'),'wrapper reason/relevant regex must capture [Looped Fake Source] so [Size Guard] does not overwrite it');
+ assert.ok(!wrapper.includes('\\[quarantine\\]|'),'wrapper must not let informational [Quarantine] lines overwrite real failure reasons');
+ assert.ok(wrapper.includes('\\[quarantine\\]\\s+force-fresh cleanup failed'),'wrapper must still capture [Quarantine] force-fresh cleanup failed');
+ assert.ok(wrapper.includes('\\[validation (?:rejected|inconclusive)\\]'),'wrapper must capture [Validation rejected] and [Validation inconclusive] reasons');
 });
 
 test('source precheck detects frozen video timestamps and tags [Source media corruption]',()=>{
