@@ -1830,7 +1830,7 @@ const effectiveSdrSource = (video,info,scan) => {
   }
   return effective;
 };
-const isUnknownColorValue = value => value === undefined || value === null || value === '' || /^(?:unknown|unspecified|n\/?a|none)$/i.test(String(value).trim());
+const isUnknownColorValue = value => value === undefined || value === null || value === '' || /^(?:unknown|unspecified|reserved|n\/?a|none)$/i.test(String(value).trim());
 const normalizeColorRange = value => {
   const range=String(value || '').trim().toLowerCase();
   if (['tv','mpeg','limited'].includes(range)) return 'tv';

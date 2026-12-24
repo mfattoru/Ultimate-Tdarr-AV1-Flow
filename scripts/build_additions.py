@@ -4,7 +4,7 @@ import re
 one('  if (isUndersized) {', '''  if (isUndersized) {
     if (!isAlreadyAV1 && !quarantinedCandidate && Number.isFinite(durationSec) && durationSec >= 120 && fs.existsSync(outputPath)) {
       try {
-        const outProbe = probeFile(ffprobeBin, outputPath);
+        const outProbe = JSON.parse(execFileSync(ffprobeBin, ["-v", "error", "-show_streams", "-show_format", "-of", "json", outputPath], { encoding: "utf8", timeout: 120000, maxBuffer: 16 * 1024 * 1024 }));
         const outDur = resolveProbeDuration(outProbe);
         if (Number.isFinite(outDur) && Math.abs(outDur - durationSec) <= Math.max(5, durationSec * 0.05)) {
           const looped = await detectLoopedStillFrameSource({ ffmpeg: ffmpegBin, sourcePath: inputPath, sourceVideoIndex: mainVideo.index, durationSec, runProcess: runTimelineProcess });

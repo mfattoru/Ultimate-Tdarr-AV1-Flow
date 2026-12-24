@@ -487,4 +487,23 @@ test('subtitle timing covers precheck limits, hex/line parsing edges, ASS recons
 
  assert.deepEqual(getSubtitleTimelineFilterOptions(null,null),{ignoreEmptySubtitleMaxBytes:0});
  assert.equal(filterSubtitleScanDiagnostics('[png @ 0x1234] warn',[{codec_name:'png'}]),'');
+
+ // Multi-megabyte ASS packet hex dumps must parse without regex backtracking stack overflow
+ const bigCueBody='1,Default,,0,0,0,,' + 'A'.repeat(160000);
+ const bigPayload='10,' + bigCueBody;
+ const bigBuf=Buffer.from(bigPayload,'utf8');
+ const hexLines=[];
+ for(let off=0;off<bigBuf.length;off+=16){
+  const slice=bigBuf.subarray(off,off+16);
+  const groups=[];
+  for(let j=0;j<slice.length;j+=2)groups.push(slice.subarray(j,j+2).toString('hex'));
+  hexLines.push(`${off.toString(16).padStart(8,'0')}: ${groups.join(' ')}  .`);
+ }
+ const bigLine=`pts_time=12.340000|dts_time=12.340000|duration_time=3.050000|pos=251684965|data=\\n${hexLines.join('\\n')}\\n|data_hash=${sha(bigPayload)}`;
+ const bigParsed=parseSubtitlePacketLine(bigLine);
+ assert.equal(bigParsed.pts,12.34);
+ assert.equal(bigParsed.position,251684965);
+ assert.equal(bigParsed.payloadHash,sha(bigPayload));
+ assert.equal(bigParsed.cueHash,sha(bigCueBody));
+ assert.equal(bigParsed.readOrder,10);
 });

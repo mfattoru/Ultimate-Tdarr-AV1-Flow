@@ -1483,3 +1483,28 @@ Must run cleanly inside `arc_av1_monolithic` before returning `outputNumber: 5`:
 1. **Red Phase:** Add failing tests in `tests/validation.test.js`, `tests/arr_action.test.js`, `tests/failure_notify.test.js`, and `tests/flow.test.js`.
 2. **Green Phase:** Implement `detectLoopedStillFrameSource` in `src/validation.js`, `arr_action.js` trigger, `failure_notify.js` classification, and `build_additions.py` wiring; rebuild `flow.json`.
 3. **Verify:** Run `make check` (`python3 scripts/build.py`, `npm run test:coverage`, `git diff --check`) and `python3 scripts/stage_signatures.py --check-isolation`.
+
+
+---
+
+# V16.25 Production Error Fixes Plan (Slime ASS Regex Overflow, Dexter Reserved Color, Dune `probeFile`)
+
+## Change Categorization
+- **In-Place Bug Fixes (Non-Breaking):** Fix three confirmed flow bugs from Unraid Tdarr production (`table3` errors on 2026-12-23). The fourth error (`Only Murders in the Building S06E06`, `S5QEC2C`) is a genuine candidate validation failure where the quarantined `seek_heal_remux` candidate decoded 51900 frames vs source 51903 frames, so no validation bypass is needed.
+
+## Files Affected
+- [`src/subtitle_timing.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/subtitle_timing.js):
+  - Replace the nested-quantifier regex in `parseSubtitlePacketLine` (`/(?:^|\|)data=((?:\\n[0-9a-f]{8}:\s+(?:[0-9a-f]{2,4}\s+)+.*?)+\\n)(?=\||$)/i`) with a linear-time `indexOf` scan for `data=\n` / `|data=\n` and its terminating `\n|` or trailing `\n`, eliminating `RangeError: Maximum call stack size exceeded` on multi-megabyte ASS packet lines (`Slime S01E23`, 5.58 MB line).
+- [`src/policy.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/src/policy.js):
+  - Update `isUnknownColorValue` to treat `reserved` (AV1 OBU code `0`) as unknown alongside `unknown`, `unspecified`, `n/a`, and `none` so untagged SDR sources encoded with QSV AV1 (`color_transfer=reserved`, `color_primaries=reserved`) pass `validateUntaggedOutput` (`Dexter - Resurrection S02E10`).
+- [`scripts/build_additions.py`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/scripts/build_additions.py):
+  - Replace `probeFile(ffprobeBin, outputPath)` in `[Looped Fake Check]` with `JSON.parse(execFileSync(ffprobeBin, ["-v", "error", "-show_streams", "-show_format", "-of", "json", outputPath], { encoding: "utf8", timeout: 120000, maxBuffer: 16 * 1024 * 1024 }))` (`Dune Part Three (2026)`).
+- [`tests/subtitle_timing.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/subtitle_timing.test.js), [`tests/policy.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/policy.test.js), [`tests/flow.test.js`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/tests/flow.test.js):
+  - Add TDD tests for multi-megabyte `parseSubtitlePacketLine` hex dumps, `reserved` color values on untagged output, and `[Looped Fake Check]` probe wiring without `probeFile`.
+- [`flow.json`](file:///Users/mfattoru/Documents/ChatGPT/Homelab/Ultimate-Tdarr-AV1-Flow/flow.json):
+  - Regenerate via `make check`.
+
+## Step-by-Step Execution Path (TDD)
+1. **Red Phase:** Add failing tests in `tests/subtitle_timing.test.js`, `tests/policy.test.js`, and `tests/flow.test.js`.
+2. **Green Phase:** Apply fixes in `src/subtitle_timing.js`, `src/policy.js`, and `scripts/build_additions.py`; rebuild `flow.json`.
+3. **Verify:** Run `make check` (`python3 scripts/build.py`, `npm run test:coverage`, `git diff --check`) and `python3 scripts/stage_signatures.py --check-isolation`.

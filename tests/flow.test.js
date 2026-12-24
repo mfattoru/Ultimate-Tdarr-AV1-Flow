@@ -467,4 +467,5 @@ test('V16.23 timestamp-isolated decode verifies source decoded frame count when 
 test('V16.24 undersized guard probes for looped still-frame fake sources and tags [Looped Fake Source]',()=>{
  assert.ok(engine.includes('detectLoopedStillFrameSource({'),'isUndersized must invoke detectLoopedStillFrameSource before deleting candidate');
  assert.ok(engine.includes('[Looped Fake Source]'),'engine must tag confirmed looped still-frame fakes for Arr replacement');
+ assert.ok(!engine.includes('probeFile('),'engine must not reference undefined probeFile helper');
 });

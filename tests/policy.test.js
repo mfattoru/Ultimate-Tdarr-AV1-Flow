@@ -764,6 +764,7 @@ test('untagged video can encode without assigning missing color metadata',()=>{
  const v={codec_name:'hevc',color_range:'tv'},info={},scan={...pqScan,colorInfo:{observed:{color_range:'tv'}},staticInfo:{mastering:null,light:null,conflict:false}};
  assert.equal(p.testUntagged(v,info,scan),true);
  assert.doesNotThrow(()=>p.testUntaggedOutput(v,{codec_name:'av1',color_range:'tv'},scan));
+ assert.doesNotThrow(()=>p.testUntaggedOutput(v,{codec_name:'av1',color_range:'tv',color_transfer:'reserved',color_primaries:'reserved'},{...scan,colorInfo:{observed:{color_range:'tv',color_transfer:'reserved',color_primaries:'reserved'}}}));
  assert.throws(()=>p.testUntaggedOutput(v,{codec_name:'av1',color_range:'tv',color_transfer:'bt709'},scan),/color/i);
  assert.throws(()=>p.testUntaggedOutput(v,{codec_name:'av1',color_range:'pc'},scan),/color/i);
 });

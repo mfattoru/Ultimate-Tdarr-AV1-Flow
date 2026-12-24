@@ -54,11 +54,21 @@ function isEmptyAssCueBody(cueBody) {
   return text.slice(pos + 1).trim() === '';
 }
 function parseSubtitlePacketLine(line) {
+  const text = String(line || '');
   let rawData = null;
-  const cleanLine = String(line || '').replace(/(?:^|\|)data=((?:\\n[0-9a-f]{8}:\s+(?:[0-9a-f]{2,4}\s+)+.*?)+\\n)(?=\||$)/i, (_, dump) => {
-    rawData = dump.replace(/\\n/g, '\n');
-    return '';
-  });
+  let cleanLine = text;
+  const dataMarker = text.startsWith('data=\\n') ? 0 : text.indexOf('|data=\\n');
+  if (dataMarker >= 0) {
+    const valueStart = dataMarker + (dataMarker === 0 ? 5 : 6);
+    const nextField = text.indexOf('\\n|', valueStart);
+    if (nextField >= 0) {
+      rawData = text.slice(valueStart, nextField + 2).replace(/\\n/g, '\n');
+      cleanLine = (dataMarker === 0 ? '' : text.slice(0, dataMarker)) + text.slice(nextField + 2);
+    } else if (text.endsWith('\\n')) {
+      rawData = text.slice(valueStart).replace(/\\n/g, '\n');
+      cleanLine = dataMarker === 0 ? '' : text.slice(0, dataMarker);
+    }
+  }
   const fields = {};
   for (const entry of cleanLine.split('|')) {
     const separator = entry.indexOf('=');
