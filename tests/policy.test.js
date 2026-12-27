@@ -333,11 +333,15 @@ test('only known Arc QSV decode profiles use hardware decode; other codecs retai
 test('output keeps an explicitly signaled sample aspect ratio',()=>{
  assert.equal(typeof p.testAspect,'function');
  assert.doesNotThrow(()=>p.testAspect({sample_aspect_ratio:'4:3'},{sample_aspect_ratio:'8:6'}));
+ assert.doesNotThrow(()=>p.testAspect({sample_aspect_ratio:'42721:42720'},{sample_aspect_ratio:'1:1'}));
+ assert.throws(()=>p.testAspect({sample_aspect_ratio:'1005:1000'},{sample_aspect_ratio:'1:1'}),/aspect/i);
  assert.throws(()=>p.testAspect({sample_aspect_ratio:'4:3'},{sample_aspect_ratio:'1:1'}),/aspect/i);
 });
 
 test('missing source SAR uses the FFmpeg 1:1 default only when output geometry is unchanged',()=>{
  assert.doesNotThrow(()=>p.testAspect({width:1920,height:1040},{width:1920,height:1040,sample_aspect_ratio:'1:1'}));
+ assert.doesNotThrow(()=>p.testAspect({width:1280,height:952},{width:1280,height:952,sample_aspect_ratio:'42721:42720'}));
+ assert.throws(()=>p.testAspect({width:1920,height:1040},{width:1920,height:1040,sample_aspect_ratio:'1005:1000'}),/aspect/i);
  assert.throws(()=>p.testAspect({width:1920,height:1040},{width:1920,height:1040,sample_aspect_ratio:'4:3'}),/aspect/i);
  assert.throws(()=>p.testAspect({width:1920,height:1040},{width:1280,height:720,sample_aspect_ratio:'1:1'}),/aspect/i);
 });

@@ -164,8 +164,8 @@ const validateAspect = (source, output, checkOutputFieldOrder = true) => {
     const sameGeometry=Number.isSafeInteger(Number(source.width)) && Number(source.width)>0
       && Number.isSafeInteger(Number(source.height)) && Number(source.height)>0
       && Number(source.width)===Number(output.width) && Number(source.height)===Number(output.height);
-    if (!sourceSarMissing || !sameGeometry || Math.abs(b-1)>1e-6) throw Error('Source or output sample aspect ratio is missing or changed');
-  } else if (Math.abs(a-b)>1e-6) throw Error('Source or output sample aspect ratio is missing or changed');
+    if (!sourceSarMissing || !sameGeometry || Math.abs(b-1)>1e-3) throw Error('Source or output sample aspect ratio is missing or changed');
+  } else if (Math.abs(a-b)>1e-3) throw Error('Source or output sample aspect ratio is missing or changed');
   if (checkOutputFieldOrder && isInterlacedFieldOrderTag(output)) throw Error('Output has interlaced field order');
 };
 
