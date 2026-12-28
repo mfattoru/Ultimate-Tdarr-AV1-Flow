@@ -240,6 +240,7 @@ test('flow normalizes out-of-order ASS tracks and validates preserved dynamic HD
  assert.ok(engine.includes('const isStreamCopyFallback = expected.outputMarker === "ArcAV1_SeekHeal_V15"'),'engine must distinguish seek-heal stream-copy remuxes during HDR validation');
  assert.ok(engine.includes('validateHdr10(sourceHdrCopy, outputHdrCopy, {allowDynamicHdr: true})'),'stream-copy fallback must validate HDR metadata while preserving source dynamic HDR');
  assert.ok(engine.includes('(forceStreamCopy && !remuxSyntheticDts) ? "+genpts+igndts" : "+genpts"'),'normal encodes must preserve valid input DTS while stream-copy remuxes use +genpts+igndts unless remuxSyntheticDts is active');
+ assert.ok(engine.includes('inputContainer === "avi" && !forceStreamCopy'),'AVI encodes must omit -fflags +genpts to avoid shifting B-frame PTS onto the next frame');
 });
 
 test('Dolby Vision Profile 5 converts via libplacebo with Intel Vulkan override and Option 1A logs Level 6 fallback warnings',()=>{

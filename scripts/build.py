@@ -1590,7 +1590,7 @@ one('    return spawnSync(ffmpegBin, cmdArgs, { encoding: "utf8", maxBuffer: 50 
       ? {VK_ICD_FILENAMES:INTEL_VULKAN_ICD,VK_DRIVER_FILES:INTEL_VULKAN_ICD}
       : undefined;
     return runLimitedFfmpeg({command:"prlimit",argv:[`--fsize=${useUnlimitedRlimit ? "unlimited" : `${processSizeLimit}:unlimited`}`, "--", ffmpegBin, ...cmdArgs],durationSec,updateWorker:args.updateWorker,workerDetails,progressStart,progressEnd,capacity:processCapacity,env:ffmpegEnv});''')
-one('    const cmdArgs = ["-y", "-xerror", "-fflags", "+genpts+igndts"];', '    const cmdArgs = ["-y", "-xerror", "-progress", "pipe:1", "-nostats", "-fflags", (forceStreamCopy && !remuxSyntheticDts) ? "+genpts+igndts" : "+genpts"];')
+one('    const cmdArgs = ["-y", "-xerror", "-fflags", "+genpts+igndts"];', '    const cmdArgs = ["-y", "-xerror", "-progress", "pipe:1", "-nostats", ...(inputContainer === "avi" && !forceStreamCopy ? [] : ["-fflags", (forceStreamCopy && !remuxSyntheticDts) ? "+genpts+igndts" : "+genpts"])];')
 one('      "-avoid_negative_ts", "make_zero",', '      "-avoid_negative_ts", "make_non_negative",')
 one('''    if (hasClampedChapters && clampedMetaPath) {
       cmdArgs.push("-i", clampedMetaPath, "-map_metadata", "0", "-map_chapters", "1");
