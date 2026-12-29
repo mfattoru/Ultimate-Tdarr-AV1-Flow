@@ -57,6 +57,7 @@ const engineExports = {
   testMediaInfoColors: 'validateMediaInfoHdrColors',
   testSdrSource: 'effectiveSdrSource',
   testUntagged: 'isUntaggedVideo',
+  testUntaggedObservedSdr: 'isUntaggedWithObservedSdr',
   testUntaggedOutput: 'validateUntaggedOutput',
   testUntaggedRange: 'inferUntaggedColorRange',
   testUntaggedRangeArgs: 'untaggedColorRangeArgs',

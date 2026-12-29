@@ -117,6 +117,7 @@ SYMBOL_STAGE_MAP: dict[str, dict[str, tuple[str, ...]]] = {
         "inferUntaggedColorRange": ("precheck_video", "encode"),
         "untaggedColorRangeArgs": ("encode",),
         "isUntaggedVideo": ("precheck_video", "encode", "decode"),
+        "isUntaggedWithObservedSdr": ("precheck_video", "encode", "decode"),
         "validateUntaggedOutput": ("decode",),
     },
     "subtitle_timing.js": {

@@ -847,6 +847,35 @@ test('untagged output cannot acquire a frame-only color range',()=>{
  assert.throws(()=>p.testUntaggedOutput({color_range:'tv'},{color_range:'tv'},{colorInfo:{observed:{color_range:'pc'}}}),/range/i);
 });
 
+test('untagged stream with consistent observed SDR frames routes to SDR without loosening isUntaggedVideo',()=>{
+ assert.equal(typeof p.testUntaggedObservedSdr,'function');
+ const v={codec_name:'h264',pix_fmt:'yuv420p'};
+ const info={};
+ const bt709Scan={...pqScan,colorInfo:{observed:{color_transfer:'bt709',color_primaries:'bt709',color_space:'bt709',color_range:'tv'}},staticInfo:{mastering:null,light:null,conflict:false}};
+ assert.equal(p.testUntagged(v,info,bt709Scan),false);
+ assert.equal(p.testUntaggedObservedSdr(v,info,bt709Scan),true);
+ const sdr=p.testSdrSource(v,info,bt709Scan);
+ assert.equal(sdr.color_transfer,'bt709');
+ assert.equal(sdr.color_primaries,'bt709');
+ assert.equal(sdr.color_space,'bt709');
+ assert.equal(sdr.color_range,'tv');
+ // Rejects conflicts, HDR signals, BT.2020, stream/MediaInfo tags, or empty observed fields
+ assert.equal(p.testUntaggedObservedSdr(v,info,{...bt709Scan,colorInfo:{...bt709Scan.colorInfo,conflict:true}}),false);
+ assert.equal(p.testUntaggedObservedSdr(v,info,{...bt709Scan,dovi:1}),false);
+ assert.equal(p.testUntaggedObservedSdr(v,info,{...bt709Scan,hdr10plus:1}),false);
+ assert.equal(p.testUntaggedObservedSdr(v,info,{...bt709Scan,hdrVivid:1}),false);
+ assert.equal(p.testUntaggedObservedSdr(v,info,{...bt709Scan,otherDynamic:1}),false);
+ assert.equal(p.testUntaggedObservedSdr(v,info,{...bt709Scan,staticInfo:{mastering:{},light:null,conflict:false}}),false);
+ assert.equal(p.testUntaggedObservedSdr(v,info,{...bt709Scan,colorInfo:{observed:{color_transfer:'smpte2084',color_primaries:'bt709',color_space:'bt709',color_range:'tv'}}}),false);
+ assert.equal(p.testUntaggedObservedSdr(v,info,{...bt709Scan,colorInfo:{observed:{color_transfer:'arib-std-b67',color_primaries:'bt709',color_space:'bt709',color_range:'tv'}}}),false);
+ assert.equal(p.testUntaggedObservedSdr(v,info,{...bt709Scan,colorInfo:{observed:{color_transfer:'bt709',color_primaries:'bt2020',color_space:'bt709',color_range:'tv'}}}),false);
+ assert.equal(p.testUntaggedObservedSdr(v,info,{...bt709Scan,colorInfo:{observed:{color_transfer:'bt709',color_primaries:'bt709',color_space:'bt2020nc',color_range:'tv'}}}),false);
+ assert.equal(p.testUntaggedObservedSdr(v,info,{...bt709Scan,colorInfo:{observed:{color_range:'tv'}}}),false);
+ assert.equal(p.testUntaggedObservedSdr({...v,color_transfer:'bt709'},info,bt709Scan),false);
+ assert.equal(p.testUntaggedObservedSdr(v,{HDR_Format:'SMPTE ST 2086'},bt709Scan),false);
+ assert.equal(p.testUntaggedObservedSdr({...v,side_data_list:[{side_data_type:'DOVI configuration record'}]},info,bt709Scan),false);
+});
+
 test('Profile 7 Blu-ray with verified HDR10 base can fall back to static HDR10',()=>{
  const v={...pqVideo,side_data_list:[{...dvConfig,dv_profile:7,el_present_flag:1,dv_bl_signal_compatibility_id:6}]};
  const i={HDR_Format:'Dolby Vision / SMPTE ST 2086',HDR_Format_Compatibility:'Blu-ray / HDR10',transfer_characteristics:'PQ',colour_primaries:'BT.2020',matrix_coefficients:'BT.2020 non-constant',colour_range:'Limited'};

@@ -1069,6 +1069,12 @@ one('  const isEncodedByUs = Boolean(encodedByKey && String(formatTags[encodedBy
       if (!effectiveRange) throw new Error("Untagged SDR YUV range could not be inferred safely");
       sdrSource.color_range=effectiveRange;
       log(`[Color] Input transfer, primaries, and matrix are unspecified; using ${effectiveRange==='tv'?'TV limited':'PC full'} range for the untagged SDR YUV encode.`);
+    } else if (isUntaggedWithObservedSdr(mainVideo,infoVideos[0],frameScan)) {
+      validateEffectiveSdrTransfer(mainVideo,infoVideos[0],frameScan);
+      validateSdrFrameSignaling("sdr",frameScan,mainVideo);
+      sdrSource = effectiveSdrSource(mainVideo,infoVideos[0],frameScan);
+      hdrClass = "sdr";
+      log("[Color] Input stream and MediaInfo lack color tags, but decoded frames carry consistent SDR signaling; encoding as SDR.");
     } else if (preflightDoviRoute === "orphan_dovi_sdr" && isExplicitSdrColorTriplet(mainVideo, infoVideos[0]) && !frameScan.dovi && !frameScan.hdr10plus && !frameScan.hdrVivid && !frameScan.otherDynamic && !frameScan.staticInfo?.conflict && !frameScan.staticInfo?.introSplice && !frameScan.staticInfo?.outroSplice && !frameScan.staticInfo?.varyingCll) {
       validateEffectiveSdrTransfer(mainVideo, infoVideos[0], frameScan);
       validateSdrFrameSignaling("sdr", frameScan, mainVideo);

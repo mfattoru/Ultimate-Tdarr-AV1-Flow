@@ -1905,6 +1905,21 @@ const isUntaggedVideo = (video,info,scan) => {
   }
   return true;
 };
+const isUntaggedWithObservedSdr = (video,info,scan) => {
+  if (!scan || !scan.frames || scan.interlaced || scan.dovi || scan.hdr10plus || scan.hdrVivid || scan.otherDynamic || !scan.staticInfo || scan.staticInfo.mastering || scan.staticInfo.light || scan.staticInfo.conflict || scan.colorInfo?.conflict) return false;
+  if ((video?.side_data_list || []).some(s=>isDynamicHdrSignal(s.side_data_type) || /mastering display|content light|dovi configuration/i.test(String(s.side_data_type || '')))) return false;
+  for (const field of ['color_transfer','color_primaries','color_space']) if (!isUnknownColorValue(video?.[field])) return false;
+  for (const [field,value] of Object.entries(info || {})) {
+    if (!/_source$/i.test(field) && /hdr|dolby|dovi|colour_primaries|color_primaries|transfer_characteristics|matrix_coefficients/i.test(field) && !isUnknownColorValue(value)) return false;
+  }
+  const observed=scan.colorInfo?.observed || {};
+  const transfer=observed.color_transfer, primaries=observed.color_primaries, matrix=observed.color_space;
+  if (isUnknownColorValue(transfer) && isUnknownColorValue(primaries) && isUnknownColorValue(matrix)) return false;
+  if (!isUnknownColorValue(transfer) && !normalizeSdrTransfer(transfer)) return false;
+  if (!isUnknownColorValue(primaries) && normalizeColorToken(primaries)==='bt2020') return false;
+  if (!isUnknownColorValue(matrix) && !normalizeSdrMatrix(matrix)) return false;
+  return true;
+};
 const validateUntaggedOutput = (source,output,scan) => {
   for (const field of ['color_transfer','color_primaries','color_space']) if (!isUnknownColorValue(output[field]) || !isUnknownColorValue(scan?.colorInfo?.observed?.[field])) throw Error(`Untagged output assigned color ${field}`);
   const wanted=source.color_range, got=output.color_range;
