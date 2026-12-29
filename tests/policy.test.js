@@ -876,6 +876,18 @@ test('untagged stream with consistent observed SDR frames routes to SDR without 
  assert.equal(p.testUntaggedObservedSdr({...v,side_data_list:[{side_data_type:'DOVI configuration record'}]},info,bt709Scan),false);
 });
 
+test('Matroska EBML container truncation diagnostics classify as known video and audio corruption',()=>{
+ const samples=[
+  "[matroska,webm @ 0x5620be53b4c0] Length 6 indicated by an EBML number's first byte 0x05 at pos 179195938 (0xaae5022) exceeds max length 4.",
+  "[matroska,webm @ 0x5620be53b4c0] Element at 0xace9bea ending at 0xaec6d2a exceeds containing master element ending at 0xad5a2c4"
+ ];
+ for (const line of samples) {
+  assert.equal(p.testIsKnownVideoCorruptionDiagnostic(line),true);
+  assert.equal(p.testIsKnownAudioCorruptionDiagnostic(line),true);
+ }
+ assert.equal(p.testIsKnownAudioCorruptionDiagnostic('Cannot allocate memory'),false);
+});
+
 test('Profile 7 Blu-ray with verified HDR10 base can fall back to static HDR10',()=>{
  const v={...pqVideo,side_data_list:[{...dvConfig,dv_profile:7,el_present_flag:1,dv_bl_signal_compatibility_id:6}]};
  const i={HDR_Format:'Dolby Vision / SMPTE ST 2086',HDR_Format_Compatibility:'Blu-ray / HDR10',transfer_characteristics:'PQ',colour_primaries:'BT.2020',matrix_coefficients:'BT.2020 non-constant',colour_range:'Limited'};

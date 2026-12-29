@@ -103,7 +103,7 @@ const scanAudioDtsPackets = async (ffprobe, file, streamIndex, timeBase, runProc
 };
 
 /** Scan DTS order across one or more retained audio streams in a single container pass. */
-const scanAudioDtsPacketsBatch = async (ffprobe, file, streams, runProcess, onProgress, fileSizeHint=0) => {
+const scanAudioDtsPacketsBatch = async (ffprobe, file, streams, runProcess, onProgress, fileSizeHint=0, onDiagnostic=null) => {
   if (!Array.isArray(streams) || streams.length === 0) return new Map();
   const entries = new Map();
   for (const stream of streams) {
@@ -136,7 +136,7 @@ const scanAudioDtsPacketsBatch = async (ffprobe, file, streams, runProcess, onPr
     : ['-v','error','-select_streams','a','-show_packets','-show_entries','packet=stream_index,dts_time,pos','-of','compact=p=0:nk=0',file];
   let lastRatio=0, lastReportedRatio=-1, lastReportAt=0;
   const fileSize = Number(fileSizeHint) > 0 ? Number(fileSizeHint) : 0;
-  await runProcess(ffprobe, argv, line => {
+  const onLine = line => {
     const text = String(line || '');
     let targetEntry = singleStream;
     if (!targetEntry) {
@@ -168,7 +168,14 @@ const scanAudioDtsPacketsBatch = async (ffprobe, file, streams, runProcess, onPr
         }
       }
     }
-  });
+  };
+  if (typeof onDiagnostic === 'function') {
+    await runProcess(ffprobe, argv, onLine, null, (diagnostic, streaming=false) => {
+      try { onDiagnostic(diagnostic, streaming); } catch (_) {}
+    });
+  } else {
+    await runProcess(ffprobe, argv, onLine);
+  }
   if (typeof onProgress === 'function' && lastRatio < 1) try { onProgress(1); } catch (_) {}
   const results = new Map();
   for (const [idx, entry] of entries) {

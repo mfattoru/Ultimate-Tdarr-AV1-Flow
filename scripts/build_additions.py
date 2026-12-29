@@ -444,7 +444,10 @@ one('  const finalAudioStreams = candidateAudio.filter(s => !prunedAudioIndices.
       workerDetails:initialWorkerProgressDetails,
       minStep:0.01
     });
-    const dtsTimings=await dtsEmitter.run(()=>scanAudioDtsPacketsBatch(ffprobeBin,inputPath,finalAudioStreams.map(s=>({index:s.index,timeBase:s.time_base})),runTimelineProcess,ratio=>dtsEmitter.update(ratio),originalSourceSizeInBytes));
+    let dtsDiagnostics="";
+    const dtsTimings=await dtsEmitter.run(()=>scanAudioDtsPacketsBatch(ffprobeBin,inputPath,finalAudioStreams.map(s=>({index:s.index,timeBase:s.time_base})),runTimelineProcess,ratio=>dtsEmitter.update(ratio),originalSourceSizeInBytes,diagnostic=>{dtsDiagnostics=String(diagnostic || "");}));
+    const dtsCorruption=isKnownAudioCorruptionDiagnostic(dtsDiagnostics);
+    const dtsCorruptionSuffix=dtsCorruption?` Container diagnostic: ${dtsDiagnostics.replace(/\\s+/g," ").trim().slice(-500)}`:"";
     for (let position=0; position<finalAudioStreams.length; position++) {
       const stream=finalAudioStreams[position];
       const timing=dtsTimings.get(stream.index);
@@ -455,9 +458,13 @@ one('  const finalAudioStreams = candidateAudio.filter(s => !prunedAudioIndices.
       }
       if (!timing.repairable) {
         const cause=timing.timeBaseKnown?`${timing.missingDts} packet(s) without DTS`:`no valid stream time base (${stream.time_base || "missing"})`;
-        throw new Error(`[Audio guard] Source audio stream 0:${stream.index} has ${timing.backwardSteps} backward DTS transition(s), but ${cause}; a bounded copy repair cannot be proven safe.`);
+        const prefix=dtsCorruption?"[Source media corruption]":"[Audio guard]";
+        throw new Error(`${prefix} Source audio stream 0:${stream.index} has ${timing.backwardSteps} backward DTS transition(s), but ${cause}; a bounded copy repair cannot be proven safe.${dtsCorruptionSuffix}`);
       }
-      if (!timing.withinLimit) throw new Error(`[Audio guard] Source audio stream 0:${stream.index} needs up to ${(timing.maxRepairSeconds*1000).toFixed(1)} ms of DTS correction, above the ${MAX_AUDIO_TIMESTAMP_REPAIR_SECONDS*1000} ms repair limit.`);
+      if (!timing.withinLimit) {
+        const prefix=dtsCorruption?"[Source media corruption]":"[Audio guard]";
+        throw new Error(`${prefix} Source audio stream 0:${stream.index} needs up to ${(timing.maxRepairSeconds*1000).toFixed(1)} ms of DTS correction, above the ${MAX_AUDIO_TIMESTAMP_REPAIR_SECONDS*1000} ms repair limit.${dtsCorruptionSuffix}`);
+      }
       audioTimestampRepairs.set(stream.index,timing);
       log(`[Audio precheck] Source audio timestamp repair: stream 0:${stream.index}; ${timing.backwardSteps} backward DTS transition(s), ${timing.nonIncreasingSteps-timing.backwardSteps} equal transition(s) preserved, ${timing.adjustedPackets} packet(s) adjusted, maximum ${(timing.maxRepairSeconds*1000).toFixed(1)} ms (limit ${MAX_AUDIO_TIMESTAMP_REPAIR_SECONDS*1000} ms); compressed audio remains stream-copied.`);
     }

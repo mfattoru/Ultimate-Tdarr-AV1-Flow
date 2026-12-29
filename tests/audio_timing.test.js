@@ -243,3 +243,40 @@ test('audio timing covers invalid time bases, null timelines, line parsing edges
   assert.equal(batch.get(0).packetCount,2);
   assert.equal(batch.get(1).missingDts,1);
 });
+
+test('batched audio DTS packet scanner forwards stderr diagnostics when callback provided',async()=>{
+  const {scanAudioDtsPacketsBatch}=require('../src/audio_timing');
+  const seen=[];
+  const res=await scanAudioDtsPacketsBatch(
+    'ffprobe',
+    'corrupt.mkv',
+    [{index:1,timeBase:'1/1000'}],
+    async(_bin,_argv,onLine,_onErr,onDiag)=>{
+      assert.equal(typeof onDiag,'function');
+      onDiag("Length 6 indicated by an EBML number's first byte 0x05 at pos 179195938 exceeds max length 4.",true);
+      onLine('pts_time=245.856|dts_time=245.856|pos=100');
+      onLine('pts_time=244.288|dts_time=244.288|pos=200');
+    },
+    undefined,
+    200,
+    (diag,streaming)=>seen.push({diag,streaming})
+  );
+  assert.equal(res.get(1).backwardSteps,1);
+  assert.equal(seen.length,1);
+  assert.match(seen[0].diag,/EBML number's first byte/i);
+  assert.equal(seen[0].streaming,true);
+  // Callback errors must never abort the scan
+  const res2=await scanAudioDtsPacketsBatch(
+    'ffprobe',
+    'corrupt.mkv',
+    [{index:1,timeBase:'1/1000'}],
+    async(_bin,_argv,onLine,_onErr,onDiag)=>{
+      onDiag('Element at 0x1 ending at 0x2 exceeds containing master element ending at 0x3',false);
+      onLine('pts_time=0.000|dts_time=0.000|pos=50');
+    },
+    undefined,
+    100,
+    ()=>{throw new Error('diag handler error');}
+  );
+  assert.equal(res2.get(1).packetCount,1);
+});
