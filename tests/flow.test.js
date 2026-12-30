@@ -377,6 +377,9 @@ test('V16.24 engine matches FFmpeg 7 QSV decode errors for Hybrid CPU-decode fal
  assert.equal(decodeFailureRe.test('[vist#0:0/hevc @ 0x55c3c16b50c0] [dec:hevc_qsv @ 0x55c3c141cd40] Error processing packet in decoder: Invalid argument'),true);
  assert.equal(decodeFailureRe.test('Error while decoding stream #0:0'),true);
  assert.equal(decodeFailureRe.test('Error submitting packet to decoder'),true);
+ assert.equal(decodeFailureRe.test('[Parsed_hwmap_2 @ 0x14e03c0023c0] Failed to map frame: -38.'),true);
+ assert.equal(decodeFailureRe.test('[Parsed_hwmap_0 @ 0x154ebc001e40] Failed to created derived device context: -38.'),true);
+ assert.equal(decodeFailureRe.test('[vf#0:0 @ 0x557437136700] Error while filtering: Function not implemented'),true);
  assert.equal(decodeFailureRe.test('[vost#0:0/av1_qsv @ 0x1] [enc:av1_qsv @ 0x2] Could not open encoder before EOF'),false);
 });
 

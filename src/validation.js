@@ -61,7 +61,8 @@ const isKnownNonFatalAudioDecodeDiagnostic=text=>{
   let sawWarning=false,previousWasWarning=false;
   for(const line of lines){
     if(/^\[truehd @ 0x[0-9a-f]+\] quant_step_size larger than huff_lsbs$/i.test(line)
-        || /^\[dca @ 0x[0-9a-f]+\] Read past end of XLL band data$/i.test(line)){
+        || /^\[dca @ 0x[0-9a-f]+\] Read past end of XLL band data$/i.test(line)
+        || /^\[null @ 0x[0-9a-f]+\] Application provided invalid, non monotonically increasing dts to muxer\b/i.test(line)){
       sawWarning=true;previousWasWarning=true;
     } else if(previousWasWarning && /^Last message repeated [1-9]\d* times?$/i.test(line)){
       previousWasWarning=false;

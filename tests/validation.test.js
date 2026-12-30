@@ -941,3 +941,78 @@ test('V16.24 detectLoopedStillFrameSource identifies looped still-frame fakes an
   assert.equal(sparseRes.isLooped, false);
   assert.equal(sparseRes.sampledCount, 1);
 });
+
+test('audio_decode accepts exit-0 null-muxer non-monotonic DTS-only warnings and keeps failures strict', async () => {
+  const nullMuxDtsWarning = [
+    '[null @ 0x5616f441ed00] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 39071760 >= 39071760',
+    '    Last message repeated 37 times',
+    '[null @ 0x5616f441ed00] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 39071808 >= 39071808',
+    '    Last message repeated 46 times',
+    '[null @ 0x5616f441ed00] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 39071856 >= 39071856',
+    '    Last message repeated 4 times'
+  ].join('\n');
+
+  // Exit-0 null-muxer DTS-only warning passes
+  const passReport = newValidationReport();
+  await verifyCandidateDecodes({
+    report: passReport,
+    audioTracks: [[1, 1]],
+    runVideo: async () => '',
+    runAudio: async () => nullMuxDtsWarning,
+    checkSource: async () => '',
+    isCorruption: () => () => false
+  });
+  assert.deepEqual(passReport.checks, [
+    { stage: 'video_decode', outcome: 'passed' },
+    { stage: 'audio_decode', outcome: 'passed' }
+  ]);
+
+  // Mixed TrueHD warning + null-muxer DTS warning on exit 0 passes
+  const mixedReport = newValidationReport();
+  await verifyCandidateDecodes({
+    report: mixedReport,
+    audioTracks: [[1, 1]],
+    runVideo: async () => '',
+    runAudio: async () => `[truehd @ 0x55a1] quant_step_size larger than huff_lsbs\n    Last message repeated 2 times\n${nullMuxDtsWarning}`,
+    checkSource: async () => '',
+    isCorruption: () => () => false
+  });
+  assert.deepEqual(mixedReport.checks, [
+    { stage: 'video_decode', outcome: 'passed' },
+    { stage: 'audio_decode', outcome: 'passed' }
+  ]);
+
+  // Orphan "Last message repeated" without preceding warning still fails
+  await assert.rejects(verifyCandidateDecodes({
+    report: newValidationReport(),
+    audioTracks: [[1, 1]],
+    runVideo: async () => '',
+    runAudio: async () => 'Last message repeated 3 times',
+    checkSource: async () => '',
+    isCorruption: () => () => false
+  }), err => err.validation?.code === 'decode_unverified');
+
+  // Null-muxer DTS warning mixed with unrelated error still fails
+  await assert.rejects(verifyCandidateDecodes({
+    report: newValidationReport(),
+    audioTracks: [[1, 1]],
+    runVideo: async () => '',
+    runAudio: async () => `${nullMuxDtsWarning}\n[aac @ 0x55a1] Invalid data found when processing input`,
+    checkSource: async () => '',
+    isCorruption: () => text => /Invalid data/i.test(text)
+  }), err => err.validation?.code === 'candidate_decode_corruption');
+
+  // Nonzero process exit (rejected promise) with null-muxer DTS warning still fails
+  await assert.rejects(verifyCandidateDecodes({
+    report: newValidationReport(),
+    audioTracks: [[1, 1]],
+    runVideo: async () => '',
+    runAudio: async () => {
+      const err = new Error(nullMuxDtsWarning);
+      err.processFailure = { status: 183, diagnostic: nullMuxDtsWarning };
+      throw err;
+    },
+    checkSource: async () => '',
+    isCorruption: () => () => false
+  }), err => err.validation?.code === 'decode_unverified');
+});
